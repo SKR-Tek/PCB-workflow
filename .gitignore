@@ -1,0 +1,15 @@
+﻿# Local KiCad sandbox, backups & temp outputs
+.kicad_config/
+*.kicad_pcb-bak
+*.kicad_sch-bak
+*-backups/
+fp-info-cache
+pcb_compare_out/
+*.dsn
+*.ses
+*.rules
+*.log
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
