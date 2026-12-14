@@ -216,3 +216,6 @@ The `--market` flag maps markets to all applicable standards: `us`, `eu`, `autom
 <!-- SKR-TEK-PHASE-FENCE -->
 ## SKR Tek Phase Fence
 - **Scope:** Phase 3 (placement/keepouts) and Phase 4 (return paths, planes, and isolation audit) ONLY.
+
+- **Mandatory v2.1 Reference:** Read `references/mixed-signal-immunity-rf.md` before executing this phase.
+

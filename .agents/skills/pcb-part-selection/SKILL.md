@@ -286,3 +286,6 @@ kicad-cli. Hand-written Gerber scripts are no longer needed. What to do with its
 <!-- SKR-TEK-PHASE-FENCE -->
 ## SKR Tek Phase Fence
 - **Scope:** Phase 0/1 ONLY. Select tiers and keep paid JLCPCB Extended parts to 7 or fewer.
+
+- **Mandatory v2.1 Reference:** Read `references/derating-commercial-industrial.md` before executing this phase.
+

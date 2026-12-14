@@ -52,3 +52,6 @@ description: >-
 <!-- SKR-TEK-PHASE-FENCE -->
 ## SKR Tek Phase Fence
 - **Scope:** Phase 4 ONLY. Check JLCPCB Economic DFM/DFA rules, clearances, silkscreen, and CPL rotation offsets.
+
+- **Mandatory v2.1 Reference:** Read `references/dft-pogo-checklist.md` before executing this phase.
+
