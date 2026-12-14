@@ -1,5 +1,4 @@
-﻿# Local KiCad sandbox, backups & temp outputs
-.kicad_config/
+﻿.kicad_config/
 *.kicad_pcb-bak
 *.kicad_sch-bak
 *-backups/
