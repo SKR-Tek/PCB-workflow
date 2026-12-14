@@ -1,0 +1,21 @@
+﻿{
+  "workflow_version": "2.2",
+  "active_profile": "industrial",
+  "profiles": {
+    "prototype": {
+      "mlcc_voltage_derating_max": 0.70,
+      "resistor_power_derating_max": 0.70,
+      "min_tht_clearance_mm": 0.35,
+      "max_jlc_extended_parts": 12,
+      "require_eco_signoff": false
+    },
+    "industrial": {
+      "mlcc_voltage_derating_max": 0.50,
+      "resistor_power_derating_max": 0.50,
+      "min_tht_clearance_mm": 0.50,
+      "max_jlc_extended_parts": 7,
+      "require_eco_signoff": true,
+      "require_3d_cpl_preview": true
+    }
+  }
+}

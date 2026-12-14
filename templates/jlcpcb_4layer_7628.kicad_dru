@@ -1,0 +1,20 @@
+﻿(version 1)
+
+(rule "JLC_Min_Track_Clearance"
+  (constraint track_width (min 0.15mm))
+  (constraint clearance (min 0.15mm)))
+
+(rule "JLC_Min_Via_Economic"
+  (constraint hole_size (min 0.30mm))
+  (constraint via_diameter (min 0.60mm)))
+
+(rule "JLC_Copper_To_Edge"
+  (constraint edge_clearance (min 0.30mm)))
+
+(rule "JLC_Silk_To_Mask"
+  (constraint silk_clearance (min 0.15mm)))
+
+(rule "No_Signals_On_In1_GND"
+  (layer "In1.Cu")
+  (condition "A.Type == 'Track'")
+  (constraint disallow track))
