@@ -4,9 +4,16 @@
 
 ---
 
-## 1. Mandatory Phase 4 Interactive "Stop-and-Ask" Protocol
+## 1. Mandatory Phase 4 Automated Gates & Interactive "Stop-and-Ask" Protocol
 
-During Phase 4, the AI audits the **human-routed** `.kicad_pcb` (after `scripts/check_manual_routes.py` confirms manual locking). The AI must **NEVER silently alter manual routes**. Whenever a real electrical, SI, EMC, thermal, or DFM risk is detected, STOP and present each risk in this exact structure:
+During Phase 4, the AI first runs the **blocking automated gates** (any non-zero exit code halts progression):
+1. `python .agents/skills/skr-tek-pcb-workflow/scripts/check_manual_routes.py <board.kicad_pcb> --strict` (all critical & reviewed nets locked)
+2. `kicad-cli pcb drc --schematic-parity --refill-zones --severity-all --format json -o drc.json <board.kicad_pcb>` (`0` errors, `0` parity, `0` unconnected)
+3. `& "C:\Program Files\KiCad\10.0\bin\python.exe" scripts\audit_netlist_sanity.py <board.kicad_pcb> --config .kicad-happy.json` (`0` `In1.Cu` signal tracks, `0` active `B.Cu` SMDs, courtyard/THT/DFT/MLCC flex checks)
+4. `python .agents/skills/emc/scripts/emc_rules.py --schematic sch.json --pcb pcb.json --config .kicad-happy.json` (ESD/TVS proximity & `<= 1.5 mm` stub, zero `In1.Cu` signal tracks, antenna/crystal keepout presence; references `.agents/skills/emc/references/mixed-signal-grounding.md`, `immunity-esd-eft.md`, and `rf-wireless-crystal.md`)
+5. `python .agents/skills/pcb-part-selection/scripts/part_gate.py --bom-csv <bom.csv> --config .kicad-happy.json` (derating & industrial AVL second-source check)
+
+Next, the AI audits the **human-routed** `.kicad_pcb`. The AI must **NEVER silently alter manual routes**. Whenever a real electrical, SI, EMC, thermal, or DFM risk is detected, STOP and present each risk in this exact structure:
 
 ```markdown
 ### [RISK-XX] <Short Title> — Severity: CRITICAL | HIGH | MEDIUM

@@ -15,19 +15,22 @@ Zero external dependencies — Python 3.10+ stdlib only.
 """
 
 import argparse
+import csv
 import json
 import os
 import re
 import sys
 import time
-from typing import Any, Dict, List, Optional
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set
 
 from kicad_core.fileio import atomic_write_text, json_load
 from kicad_core.cli import envelope_type_error
 from kicad_core.render import normalize_severity
 
 
-GATE_VERSION = "1.0"
+GATE_VERSION = "2.0"
 
 
 # ---------------------------------------------------------------------------
@@ -511,11 +514,299 @@ def _compute_trust_posture(sch, pcb, thermal_data, emc_data):
 # Gate orchestrator
 # ---------------------------------------------------------------------------
 
+_CRITICAL_CRITICAL_REF_RE = re.compile(r"^(U|IC|Q|D|Y|VR)\d", re.I)
+_GERBER_EXTS = {
+    ".gbr", ".gtl", ".gbl", ".gts", ".gbs", ".gto", ".gbo", ".gtp", ".gbp",
+    ".gm1", ".gko", ".g1", ".g2", ".g3", ".g4", ".gd1", ".gg1",
+}
+_DRILL_EXTS = {".drl", ".xln", ".exc"}
+
+
+def _resolve_release_dir(explicit_dir: Optional[str], sch: Dict, pcb: Dict) -> Optional[Path]:
+    if explicit_dir:
+        return Path(explicit_dir)
+    for data in (pcb, sch):
+        for sf in ((data or {}).get("inputs") or {}).get("source_files") or []:
+            if isinstance(sf, str) and sf:
+                cand = Path(sf).resolve().parent / "production_release"
+                if cand.is_dir():
+                    return cand
+    cwd_cand = Path.cwd() / "production_release"
+    if cwd_cand.is_dir():
+        return cwd_cand
+    return None
+
+
+def _load_gate_profile(config_path: Optional[str], profile: Optional[str],
+                       release_dir: Optional[Path], pcb: Dict) -> tuple:
+    try:
+        import project_config as pc
+        search_dir = str(release_dir.parent) if release_dir else os.getcwd()
+        for sf in ((pcb or {}).get("inputs") or {}).get("source_files") or []:
+            if isinstance(sf, str) and sf:
+                search_dir = str(Path(sf).resolve().parent)
+                break
+        cfg, _ = pc.load_unified_config(search_dir, explicit_path=config_path)
+        return pc.get_profile_thresholds(cfg, profile=profile)
+    except Exception:
+        prof = profile or "industrial"
+        return prof, {"require_avl_second_source": prof == "industrial"}
+
+
+def _is_populated_val(val: str) -> bool:
+    s = (val or "").strip()
+    return bool(s) and s.lower() not in ("-", "na", "n/a", "none", "tbd", "~", "null")
+
+
+def _parse_refs_cell(val: str) -> List[str]:
+    return [t.strip() for t in re.split(r"[,\s;]+", val or "") if t.strip()]
+
+
+def check_cm_release_artifacts(
+    release_dir: Optional[str],
+    sch: Dict,
+    pcb: Dict,
+    gerber_data: Optional[Dict] = None,
+    config_path: Optional[str] = None,
+    profile: Optional[str] = None,
+    bom_path: Optional[str] = None,
+    cpl_path: Optional[str] = None,
+) -> List[Dict]:
+    """CM-agnostic Phase 5 artifact completeness, AVL, and BOM/CPL 1:1 parity gate."""
+    rdir = _resolve_release_dir(release_dir, sch, pcb)
+    prof_name, thresholds = _load_gate_profile(config_path, profile, rdir, pcb)
+    require_avl = bool(thresholds.get("require_avl_second_source", prof_name == "industrial"))
+
+    if rdir is None or not rdir.is_dir():
+        loc = release_dir or "production_release/"
+        return [_check(
+            "cm_release", "release_directory", "fail",
+            f"CM release directory not found ({loc}); missing Gerbers/Drills, .d356, ODB++/IPC-2581, BOM, CPL, and fab/assembly PDFs",
+            {"expected_dir": str(loc)},
+        )]
+
+    files = [p for p in rdir.rglob("*") if p.is_file()]
+    checks: List[Dict] = []
+
+    # 1. Gerbers + Excellon drills
+    gbr_files = [p for p in files if p.suffix.lower() in _GERBER_EXTS]
+    drl_files = [p for p in files if p.suffix.lower() in _DRILL_EXTS]
+    zip_gbr = False
+    zip_drl = False
+    for zp in [p for p in files if p.suffix.lower() == ".zip" and "odb" not in p.name.lower()]:
+        try:
+            with zipfile.ZipFile(zp, "r") as zf:
+                names = [n.lower() for n in zf.namelist()]
+                if any(Path(n).suffix in _GERBER_EXTS for n in names):
+                    zip_gbr = True
+                if any(Path(n).suffix in _DRILL_EXTS for n in names):
+                    zip_drl = True
+        except Exception:
+            pass
+    has_gbr = bool(gbr_files) or zip_gbr or bool(gerber_data and not (gerber_data.get("completeness") or {}).get("missing_required"))
+    has_drl = bool(drl_files) or zip_drl
+    if has_gbr and has_drl:
+        checks.append(_check(
+            "cm_release", "cm_gerbers_drills", "pass",
+            f"Gerbers ({len(gbr_files)} loose / zip={zip_gbr}) and Excellon drills ({len(drl_files)} loose / zip={zip_drl}) present",
+        ))
+    else:
+        missing_parts = []
+        if not has_gbr:
+            missing_parts.append("Gerbers")
+        if not has_drl:
+            missing_parts.append("Excellon drills (.drl/.xln)")
+        checks.append(_check(
+            "cm_release", "cm_gerbers_drills", "fail",
+            f"Missing required fabrication files: {', '.join(missing_parts)}",
+        ))
+
+    # 2. IPC-D-356 netlist (.d356)
+    d356_files = [p for p in files if p.suffix.lower() == ".d356" and p.stat().st_size > 0]
+    if d356_files:
+        checks.append(_check(
+            "cm_release", "cm_ipcd356", "pass",
+            f"IPC-D-356 netlist present: {d356_files[0].name}",
+        ))
+    else:
+        checks.append(_check(
+            "cm_release", "cm_ipcd356", "fail",
+            "Missing non-empty IPC-D-356 test netlist (*.d356)",
+        ))
+
+    # 3. ODB++ (.zip) OR IPC-2581 (.xml)
+    odb_files = []
+    for p in files:
+        low = p.name.lower()
+        if p.suffix.lower() in (".zip", ".tgz", ".gz") and "odb" in low and p.stat().st_size > 0:
+            odb_files.append(p)
+        elif p.suffix.lower() == ".zip" and p.stat().st_size > 0:
+            try:
+                with zipfile.ZipFile(p, "r") as zf:
+                    if any("matrix/matrix" in n.lower() or n.lower().startswith("odb") for n in zf.namelist()):
+                        odb_files.append(p)
+            except Exception:
+                pass
+    ipc2581_files = []
+    for p in files:
+        if p.suffix.lower() == ".xml" and p.stat().st_size > 0:
+            if "ipc2581" in p.name.lower() or "2581" in p.name.lower():
+                ipc2581_files.append(p)
+            else:
+                try:
+                    head = p.read_text(encoding="utf-8", errors="ignore")[:512]
+                    if "IPC-2581" in head:
+                        ipc2581_files.append(p)
+                except Exception:
+                    pass
+    if odb_files or ipc2581_files:
+        found_pkg = [p.name for p in (odb_files + ipc2581_files)]
+        checks.append(_check(
+            "cm_release", "cm_odb_or_ipc2581", "pass",
+            f"Universal CM package present: {', '.join(found_pkg[:3])}",
+        ))
+    else:
+        checks.append(_check(
+            "cm_release", "cm_odb_or_ipc2581", "fail",
+            "Missing ODB++ (*.zip) or IPC-2581 (*.xml) single-package manufacturing archive",
+        ))
+
+    # 4. BOM (with AVL check in industrial mode)
+    bom_file = Path(bom_path) if bom_path else None
+    if bom_file is None:
+        csvs = [p for p in files if p.suffix.lower() == ".csv" and "bom" in p.name.lower()]
+        pcba_boms = [p for p in csvs if "india" not in p.name.lower() and "dnp" not in p.name.lower()]
+        bom_file = pcba_boms[0] if pcba_boms else (csvs[0] if csvs else None)
+
+    bom_refs: Set[str] = set()
+    if bom_file is None or not bom_file.is_file():
+        checks.append(_check(
+            "cm_release", "cm_bom_avl", "fail",
+            "Missing BOM CSV in release package",
+        ))
+    else:
+        with bom_file.open("r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            headers_low = {h.strip().lower(): h for h in (reader.fieldnames or []) if h}
+            rows = list(reader)
+        has_avl_col = any(k in headers_low for k in ("alternate_mpn", "avl", "alt_mpn", "second_source"))
+        missing_avl_refs = []
+        for row in rows:
+            norm = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            dnp_flag = (norm.get("dnp") or norm.get("mount_type") or "").lower()
+            if dnp_flag in ("1", "true", "yes", "dnp", "mech"):
+                continue
+            ref_cell = norm.get("designator") or norm.get("reference") or norm.get("references") or norm.get("ref") or norm.get("refdes") or ""
+            refs = _parse_refs_cell(ref_cell)
+            bom_refs.update(refs)
+            if require_avl:
+                alt_val = norm.get("alternate_mpn") or norm.get("avl") or norm.get("alt_mpn") or norm.get("second_source") or ""
+                for r in refs:
+                    if _CRITICAL_CRITICAL_REF_RE.match(r) and not _is_populated_val(alt_val):
+                        missing_avl_refs.append(r)
+        if not rows:
+            checks.append(_check(
+                "cm_release", "cm_bom_avl", "fail",
+                f"BOM {bom_file.name} has 0 rows",
+            ))
+        elif require_avl and not has_avl_col:
+            checks.append(_check(
+                "cm_release", "cm_bom_avl", "fail",
+                f"BOM {bom_file.name} missing required Alternate_MPN / AVL column for '{prof_name}' profile",
+            ))
+        elif require_avl and missing_avl_refs:
+            checks.append(_check(
+                "cm_release", "cm_bom_avl", "fail",
+                f"{len(missing_avl_refs)} active/critical part(s) in {bom_file.name} lack Alternate_MPN/AVL ({prof_name} profile)",
+                {"missing_avl_refs": missing_avl_refs[:20]},
+            ))
+        else:
+            checks.append(_check(
+                "cm_release", "cm_bom_avl", "pass",
+                f"BOM {bom_file.name} valid ({len(bom_refs)} refs; AVL checked={require_avl})",
+            ))
+
+    # 5. CPL 1:1 parity
+    cpl_file = Path(cpl_path) if cpl_path else None
+    if cpl_file is None:
+        cpl_cands = [
+            p for p in files
+            if p.suffix.lower() == ".csv" and any(k in p.name.lower() for k in ("cpl", "pos", "pnp", "centroid"))
+        ]
+        cpl_file = cpl_cands[0] if cpl_cands else None
+
+    if cpl_file is None or not cpl_file.is_file():
+        checks.append(_check(
+            "cm_release", "cm_cpl_parity", "fail",
+            "Missing Pick-and-Place CPL CSV (*CPL*.csv / *pos*.csv) in release package",
+        ))
+    else:
+        with cpl_file.open("r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            cpl_rows = list(reader)
+        cpl_refs: Set[str] = set()
+        for row in cpl_rows:
+            norm = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            ref_cell = norm.get("designator") or norm.get("reference") or norm.get("ref") or norm.get("refdes") or ""
+            cpl_refs.update(_parse_refs_cell(ref_cell))
+        if not cpl_refs:
+            checks.append(_check(
+                "cm_release", "cm_cpl_parity", "fail",
+                f"CPL {cpl_file.name} has 0 placed designators",
+            ))
+        elif not bom_refs:
+            checks.append(_check(
+                "cm_release", "cm_cpl_parity", "fail",
+                f"Cannot verify CPL 1:1 parity for {cpl_file.name}: BOM designator set is empty",
+            ))
+        else:
+            missing_in_cpl = sorted(bom_refs - cpl_refs)
+            extra_in_cpl = sorted(cpl_refs - bom_refs)
+            if missing_in_cpl or extra_in_cpl:
+                checks.append(_check(
+                    "cm_release", "cm_cpl_parity", "fail",
+                    f"BOM vs CPL 1:1 parity mismatch (missing in CPL: {len(missing_in_cpl)}, extra in CPL: {len(extra_in_cpl)})",
+                    {"missing_in_cpl": missing_in_cpl[:15], "extra_in_cpl": extra_in_cpl[:15]},
+                ))
+            else:
+                checks.append(_check(
+                    "cm_release", "cm_cpl_parity", "pass",
+                    f"BOM and CPL 1:1 parity verified ({len(cpl_refs)} designators)",
+                ))
+
+    # 6. Fab & Assembly PDFs
+    pdfs = [p for p in files if p.suffix.lower() == ".pdf" and p.stat().st_size > 0]
+    fab_pdfs = [p for p in pdfs if any(k in p.name.lower() for k in ("fab", "fabrication", "drill", "stackup"))]
+    assy_pdfs = [p for p in pdfs if any(k in p.name.lower() for k in ("assy", "assembly", "f_fab", "placement"))]
+    if fab_pdfs and assy_pdfs:
+        checks.append(_check(
+            "cm_release", "cm_fab_assembly_pdfs", "pass",
+            f"Fab PDF ({fab_pdfs[0].name}) and Assembly PDF ({assy_pdfs[0].name}) present",
+        ))
+    else:
+        missing_pdfs = []
+        if not fab_pdfs:
+            missing_pdfs.append("Fabrication drawing PDF (*fab*.pdf)")
+        if not assy_pdfs:
+            missing_pdfs.append("Assembly drawing PDF (*assembly*.pdf / *assy*.pdf)")
+        checks.append(_check(
+            "cm_release", "cm_fab_assembly_pdfs", "fail",
+            f"Missing required manufacturing PDF(s): {', '.join(missing_pdfs)}",
+        ))
+
+    return checks
+
+
 def run_gate(sch: Dict, pcb: Dict,
              gerber_data: Optional[Dict] = None,
              thermal_data: Optional[Dict] = None,
              emc_data: Optional[Dict] = None,
              strict: bool = False,
+             release_dir: Optional[str] = None,
+             config_path: Optional[str] = None,
+             profile: Optional[str] = None,
+             bom_path: Optional[str] = None,
+             cpl_path: Optional[str] = None,
              ) -> Dict[str, Any]:
     """Run all gate checks and compute overall status."""
     t0 = time.monotonic()
@@ -529,6 +820,11 @@ def run_gate(sch: Dict, pcb: Dict,
     all_checks.extend(check_gerbers(gerber_data, pcb))
     all_checks.extend(check_thermal(thermal_data))
     all_checks.extend(check_emc(emc_data))
+    all_checks.extend(check_cm_release_artifacts(
+        release_dir, sch, pcb, gerber_data=gerber_data,
+        config_path=config_path, profile=profile,
+        bom_path=bom_path, cpl_path=cpl_path,
+    ))
 
     # Apply strict mode
     if strict:
@@ -672,6 +968,16 @@ def main(argv=None) -> int:
                         help="Compact JSON output")
     parser.add_argument("--strict", action="store_true",
                         help="Treat warnings as failures")
+    parser.add_argument("--release-dir", "-r", default=None,
+                        help="CM release artifact directory (default: production_release/)")
+    parser.add_argument("--config", "-c", default=None,
+                        help="Path to unified .kicad-happy.json config")
+    parser.add_argument("--profile", choices=("prototype", "industrial"), default=None,
+                        help="Override active profile from config")
+    parser.add_argument("--bom", default=None,
+                        help="Explicit BOM CSV path (default: auto-detected in release dir)")
+    parser.add_argument("--cpl", default=None,
+                        help="Explicit CPL CSV path (default: auto-detected in release dir)")
 
     args = parser.parse_args(argv)
     if args.text:
@@ -710,7 +1016,12 @@ def main(argv=None) -> int:
             parser.error(f"{flag} {path}: empty; expected the JSON file "
                          f"{writer} writes (--output)")
 
-    result = run_gate(sch, pcb, strict=args.strict, **optional)
+    result = run_gate(
+        sch, pcb, strict=args.strict,
+        release_dir=args.release_dir, config_path=args.config,
+        profile=args.profile, bom_path=args.bom, cpl_path=args.cpl,
+        **optional,
+    )
 
     if args.text:
         print(format_text_report(result))

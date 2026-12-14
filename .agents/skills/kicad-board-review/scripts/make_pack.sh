@@ -39,18 +39,27 @@ rm -f "$PACK/drc.json"
 "$KICAD_CLI" sch export netlist --format kicadxml -o "$PACK/net.xml" "$CSCH" >/dev/null
 "$KICAD_CLI" sch erc --format json -o "$PACK/erc.json" "$CSCH" >/dev/null 2>&1 || echo "!! kicad-cli ERC failed: no erc.json"
 "$KICAD_PYTHON" "$HERE/boarddump.py" "$CPCB" "$PACK"
-# review config: the pack's own, else the project's (one discovery convention: projfiles.py), else a starter derived
+# unified config: the pack's own (.kicad-happy.json or review_config.json), else the project's (projfiles.py), else a starter derived
 # from this board's netlist (topology.py) - never placeholder refs that silently match nothing
 STARTER=0
-if [ ! -f "$PACK/review_config.json" ]; then
-  if FOUND=$(python3 "$HERE/projfiles.py" find "$PROJ" review_config.json 2>"$PACK/.cfgmsg"); then
+CFG_FILE=""
+if [ -f "$PACK/.kicad-happy.json" ]; then
+  CFG_FILE="$PACK/.kicad-happy.json"
+elif [ -f "$PACK/review_config.json" ]; then
+  CFG_FILE="$PACK/review_config.json"
+else
+  if FOUND=$(python3 "$HERE/projfiles.py" find "$PROJ" .kicad-happy.json 2>"$PACK/.cfgmsg"); then
+    cp "$FOUND" "$PACK/.kicad-happy.json"; echo "$FOUND" > "$PACK/.config_source"
+    CFG_FILE="$PACK/.kicad-happy.json"
+  elif FOUND=$(python3 "$HERE/projfiles.py" find "$PROJ" review_config.json 2>"$PACK/.cfgmsg"); then
     cp "$FOUND" "$PACK/review_config.json"; echo "$FOUND" > "$PACK/.config_source"    # relative inputs (path_budget files) resolve next to it
+    CFG_FILE="$PACK/review_config.json"
   fi
   cat "$PACK/.cfgmsg"; rm -f "$PACK/.cfgmsg"
 fi
 "$PY" "$HERE/netdigest.py" "$PACK" "$(basename "${PCB%.kicad_pcb}")"
-if [ ! -f "$PACK/review_config.json" ]; then
-  "$PY" "$HERE/topology.py" "$PACK" --starter-config "$PACK/review_config.json"; STARTER=1
+if [ -z "$CFG_FILE" ]; then
+  "$PY" "$HERE/topology.py" "$PACK" --starter-config "$PACK/review_config.json"; STARTER=1; CFG_FILE="$PACK/review_config.json"
   echo "wrote a STARTER review_config.json derived from this board (switch nodes, hot loops, ground, power nets): check it, add bus classes and power_runs, delete \"starter\", re-run (power runs skipped this time)"
   "$PY" "$HERE/netdigest.py" "$PACK" "$(basename "${PCB%.kicad_pcb}")" >/dev/null
 else
@@ -61,7 +70,7 @@ fi
 "$PY" "$HERE/islands.py" "$PACK"        # same-net isolation of declared islands, on the filled copper
 "$PY" "$HERE/emc.py" "$PACK"
 "$PY" "$HERE/decoupling.py" "$PACK"     # nearest capacitor per IC supply pin, by copper path
-if [ "$POWER" = 1 ] && "$PY" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("power_runs") else 1)' "$PACK/review_config.json"; then
+if [ "$POWER" = 1 ] && "$PY" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("power_runs") else 1)' "$CFG_FILE"; then
   for um in ${INNER//,/ }; do "$PY" "$HERE/power.py" "$PACK" --inner-um "$um" --tag "inner_${um}um"; done
 fi
 # heat: always runs - with no "thermal" config it still lists every candidate heat source as UNKNOWN, measures the

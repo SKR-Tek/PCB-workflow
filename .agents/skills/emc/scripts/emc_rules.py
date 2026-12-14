@@ -710,6 +710,191 @@ def check_ground_domains(pcb: Dict) -> List[Dict]:
     return findings
 
 
+def check_in1_gnd_plane_purity(pcb: Dict, net_id_map: Optional[Dict] = None) -> List[Dict]:
+    """GP-006: Enforce zero non-ground / signal tracks on In1.Cu GND reference plane.
+
+    Ref: .agents/skills/emc/references/mixed-signal-grounding.md
+    """
+    findings = []
+    if not pcb:
+        return findings
+    if net_id_map is None:
+        net_id_map = _build_net_id_to_name(pcb)
+
+    tracks = pcb.get('tracks') or {}
+    segments = tracks.get('segments') or []
+    arcs = tracks.get('arcs') or []
+    layer_dist = tracks.get('layer_distribution') or {}
+
+    violating_nets = set()
+    in1_violations = 0
+
+    for seg in segments:
+        if seg.get('layer') != 'In1.Cu':
+            continue
+        nid = seg.get('net')
+        nname = seg.get('_net_name') or (net_id_map.get(nid, '') if isinstance(nid, int) else str(nid or ''))
+        if not is_emc_ground_name(nname):
+            in1_violations += 1
+            if nname:
+                violating_nets.add(nname)
+
+    for arc in arcs:
+        if arc.get('layer') != 'In1.Cu':
+            continue
+        nid = arc.get('net')
+        nname = arc.get('_net_name') or (net_id_map.get(nid, '') if isinstance(nid, int) else str(nid or ''))
+        if not is_emc_ground_name(nname):
+            in1_violations += 1
+            if nname:
+                violating_nets.add(nname)
+
+    # Fallback when --full was not used and only layer_distribution counts exist
+    if not segments and not arcs and layer_dist.get('In1.Cu', 0) > 0:
+        in1_violations = int(layer_dist.get('In1.Cu', 0))
+
+    if in1_violations > 0:
+        nets_sorted = sorted(violating_nets)
+        net_note = f" on nets: {', '.join(nets_sorted[:10])}" if nets_sorted else ""
+        findings.append(_make_finding(
+            'ground_plane', 'CRITICAL', 'GP-006',
+            title=f'In1.Cu GND plane has {in1_violations} signal/non-ground track(s) (must be 0)',
+            description=(
+                f'Detected {in1_violations} non-ground track segment(s)/arc(s) on In1.Cu{net_note}. '
+                f'In1.Cu is reserved as an unbroken solid GND reference plane; routing signals on In1.Cu '
+                f'creates return-path slots and radiates EMI.'
+            ),
+            nets=nets_sorted[:10],
+            layer='In1.Cu',
+            recommendation='Move all signal/power tracks off In1.Cu onto F.Cu, B.Cu, or In2.Cu so In1.Cu has 0 signal tracks.',
+            standard_ref='ADI MT-031 / mixed-signal-grounding.md',
+            schema_era='v3.0',
+        ))
+
+    return findings
+
+
+def _footprint_bbox_contains_or_near(keepouts: List[Dict], x: float, y: float, margin_mm: float = 4.0) -> Optional[Dict]:
+    """Return first keepout dict whose bounding box covers (x, y) within margin_mm."""
+    for kz in keepouts:
+        bbox = kz.get('bounding_box') or kz.get('outline_bbox')
+        if not bbox:
+            continue
+        if isinstance(bbox, dict):
+            bx0, by0 = bbox.get('min_x', 0), bbox.get('min_y', 0)
+            bx1, by1 = bbox.get('max_x', 0), bbox.get('max_y', 0)
+        elif isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+            bx0, by0, bx1, by1 = bbox[0], bbox[1], bbox[2], bbox[3]
+        else:
+            continue
+        if (bx0 - margin_mm <= x <= bx1 + margin_mm) and (by0 - margin_mm <= y <= by1 + margin_mm):
+            return kz
+    return None
+
+
+def check_rf_xtal_keepout(pcb: Dict, schematic: Optional[Dict] = None,
+                          net_id_map: Optional[Dict] = None) -> List[Dict]:
+    """RF-001 / CK-005: Require antenna/RF and crystal keepout zones when RF/XTAL parts exist.
+
+    Ref: .agents/skills/emc/references/rf-wireless-crystal.md
+    """
+    findings = []
+    if not pcb:
+        return findings
+
+    footprints = pcb.get('footprints') or []
+    zones = pcb.get('zones') or []
+    keepouts = list(pcb.get('keepout_zones') or [])
+    for z in zones:
+        if z.get('is_keepout'):
+            keepouts.append({
+                'name': z.get('name', ''),
+                'layers': z.get('layers', []),
+                'restrictions': z.get('keepout', {}),
+                'bounding_box': z.get('outline_bbox'),
+                'nearby_components': z.get('nearby_components', []),
+            })
+
+    xtal_refs = set()
+    rf_refs = set()
+    if schematic:
+        for xtal in get_findings(schematic, Det.CRYSTAL_CIRCUITS):
+            r = xtal.get('reference') or xtal.get('ref')
+            if r:
+                xtal_refs.add(r)
+        for rf in get_findings(schematic, Det.RF_CHAINS):
+            for comp in rf.get('components') or []:
+                r = comp if isinstance(comp, str) else (comp.get('ref') or comp.get('reference', ''))
+                if r:
+                    rf_refs.add(r)
+
+    xtal_rx = re.compile(r'(crystal|xtal|oscillator|resonator)', re.I)
+    rf_rx = re.compile(r'(antenna|pcb_ant|chip_ant|esp32|esp-?wroom|nrf5|sx12|lora|ble_?mod|wifi|rf_?mod|u\.fl)', re.I)
+
+    for fp in footprints:
+        if fp.get('dnp'):
+            continue
+        ref = fp.get('reference') or ''
+        val = str(fp.get('value') or '')
+        lib = str(fp.get('library') or fp.get('lib_id') or '')
+        fpname = str(fp.get('footprint') or '')
+        combined = f"{val} {lib} {fpname}"
+
+        is_xtal = ref in xtal_refs or ref.upper().startswith('Y') or bool(xtal_rx.search(combined))
+        is_rf = ref in rf_refs or ref.upper().startswith(('AE', 'ANT')) or bool(rf_rx.search(combined))
+
+        fx = fp.get('x')
+        fy = fp.get('y')
+        if fx is None or fy is None:
+            continue
+
+        if is_rf:
+            matched_kz = next(
+                (kz for kz in keepouts if ref in (kz.get('nearby_components') or [])),
+                None,
+            ) or _footprint_bbox_contains_or_near(keepouts, fx, fy, margin_mm=5.0)
+            if not matched_kz:
+                findings.append(_make_finding(
+                    'rf_keepout', 'CRITICAL', 'RF-001',
+                    title=f'RF/Antenna component {ref} missing copper/pour keepout zone',
+                    description=(
+                        f'RF/antenna part {ref} ({val}) at ({fx:.1f}, {fy:.1f})mm has no all-layer '
+                        f'keepout/rule area protecting its radiating element from copper pours, vias, or traces.'
+                    ),
+                    components=[ref],
+                    recommendation=(
+                        f'Add an all-layer copper/via/track keepout zone under and around the antenna of {ref} '
+                        f'per rf-wireless-crystal.md and maintain >= 15 mm metal clearance.'
+                    ),
+                    standard_ref='rf-wireless-crystal.md',
+                    schema_era='v3.0',
+                ))
+
+        if is_xtal:
+            matched_kz = next(
+                (kz for kz in keepouts if ref in (kz.get('nearby_components') or [])),
+                None,
+            ) or _footprint_bbox_contains_or_near(keepouts, fx, fy, margin_mm=3.0)
+            if not matched_kz:
+                findings.append(_make_finding(
+                    'clock_routing', 'CRITICAL', 'CK-005',
+                    title=f'Crystal/Oscillator {ref} missing trace/via keepout zone',
+                    description=(
+                        f'Crystal/oscillator {ref} ({val}) at ({fx:.1f}, {fy:.1f})mm has no keepout rule area '
+                        f'blocking unrelated signal traces and vias from routing beneath the crystal body.'
+                    ),
+                    components=[ref],
+                    recommendation=(
+                        f'Add a trace/via keepout zone beneath {ref} (preserving local quiet GND island/guard ring) '
+                        f'per rf-wireless-crystal.md.'
+                    ),
+                    standard_ref='rf-wireless-crystal.md',
+                    schema_era='v3.0',
+                ))
+
+    return findings
+
+
 # ---------------------------------------------------------------------------
 # Category 2: Decoupling Effectiveness
 # ---------------------------------------------------------------------------
@@ -3227,15 +3412,32 @@ def check_esd_protection_path(pcb: Dict,
     if not connectors:
         return findings
 
-    # Build footprint position lookup
+    # Build footprint position and connected signal-net lookups
     fp_positions = {}
+    fp_signal_nets = {}
+    fp_by_ref = {}
     for fp in footprints:
         ref = fp.get('reference', '')
+        if not ref:
+            continue
+        fp_by_ref[ref] = fp
         fp_positions[ref] = (fp.get('x') or 0, fp.get('y') or 0)
+        sig_nets = {
+            n for n in (fp.get('connected_nets') or [])
+            if n and not is_emc_ground_name(n) and not _is_power_or_ground(n)
+        }
+        if not sig_nets and isinstance(fp.get('pad_nets'), dict):
+            sig_nets = {
+                v.get('net') for v in fp['pad_nets'].values()
+                if isinstance(v, dict) and v.get('net')
+                and not is_emc_ground_name(v.get('net')) and not _is_power_or_ground(v.get('net'))
+            }
+        fp_signal_nets[ref] = sig_nets
 
     # Count ground vias near each protection device
     vias_data = pcb.get('vias', {})
     all_vias = vias_data.get('vias', [])
+    all_segments = (pcb.get('tracks') or {}).get('segments') or []
 
     for pd in protection:
         ref = pd.get('reference', pd.get('ref', ''))
@@ -3247,12 +3449,16 @@ def check_esd_protection_path(pcb: Dict,
         if ref not in fp_positions:
             continue
         px, py = fp_positions[ref]
+        pd_nets = fp_signal_nets.get(ref, set())
 
-        # Check distance from nearest external connector
+        # Prefer an external connector that shares a signal net with the TVS; fall back to nearest connector
         min_conn_dist = float('inf')
         nearest_conn = ''
         nearest_dnp = False
-        for conn in connectors:
+        nearest_conn_pos = None
+        shared_conns = [c for c in connectors if (fp_signal_nets.get(c.get('reference', ''), set()) & pd_nets)]
+        search_conns = shared_conns if shared_conns else connectors
+        for conn in search_conns:
             cx = conn.get('x') or 0
             cy = conn.get('y') or 0
             d = math.sqrt((px - cx)**2 + (py - cy)**2)
@@ -3260,9 +3466,79 @@ def check_esd_protection_path(pcb: Dict,
                 min_conn_dist = d
                 nearest_conn = conn.get('reference', '')
                 nearest_dnp = bool(conn.get('dnp'))
+                nearest_conn_pos = (cx, cy)
 
-        if min_conn_dist > 50:
+        if min_conn_dist > 50 or nearest_conn_pos is None:
             continue  # Not near any connector
+
+        # ES-003: Connector -> TVS -> Protected IC ordering and <= 1.5 mm stub check
+        if not nearest_dnp and pd_nets:
+            cx, cy = nearest_conn_pos
+            for ic_ref, ic_nets in sorted(fp_signal_nets.items()):
+                if ic_ref == ref or ic_ref == nearest_conn:
+                    continue
+                if not re.match(r'^(U|IC)\d', ic_ref, re.I):
+                    continue
+                common_nets = sorted(pd_nets & ic_nets)
+                if not common_nets:
+                    continue
+                ix, iy = fp_positions[ic_ref]
+                d_conn_ic = math.hypot(ix - cx, iy - cy)
+                if min_conn_dist > d_conn_ic + 1e-6:
+                    findings.append(_make_finding(
+                        'esd_path', 'CRITICAL', 'ES-003',
+                        title=f'TVS {ref} is further from {nearest_conn} than protected IC {ic_ref}',
+                        description=(
+                            f'ESD/TVS {ref} is {min_conn_dist:.2f}mm from external connector {nearest_conn}, '
+                            f'whereas protected IC {ic_ref} on net(s) {", ".join(common_nets[:3])} is closer '
+                            f'({d_conn_ic:.2f}mm). Strike energy reaches {ic_ref} before clamping.'
+                        ),
+                        components=[ref, nearest_conn, ic_ref],
+                        nets=common_nets[:5],
+                        recommendation=(
+                            f'Place {ref} directly at {nearest_conn} entry BEFORE {ic_ref} '
+                            f'(Connector -> TVS -> Series R -> IC per immunity-esd-eft.md).'
+                        ),
+                        standard_ref='TI SZZA009 / immunity-esd-eft.md',
+                        schema_era='v3.0',
+                    ))
+
+                # Stub / off-path check (> 1.5 mm from connector -> IC flow-through path)
+                stub_mm = point_to_segment_distance(px, py, cx, cy, ix, iy)
+                # Also inspect full trace segments on shared nets if available
+                if all_segments:
+                    net_segs = []
+                    for s in all_segments:
+                        nid = s.get('net')
+                        sname = s.get('_net_name') or (net_id_map.get(nid, '') if isinstance(nid, int) else str(nid or ''))
+                        if sname in common_nets:
+                            net_segs.append(s)
+                    if net_segs:
+                        # If TVS lies off the closest segment between conn and ic, measure min stub to segments not terminating at TVS
+                        other_dists = [
+                            point_to_segment_distance(px, py, s['x1'], s['y1'], s['x2'], s['y2'])
+                            for s in net_segs
+                            if min(math.hypot(px - s['x1'], py - s['y1']),
+                                   math.hypot(px - s['x2'], py - s['y2'])) > 0.75
+                        ]
+                        if other_dists:
+                            stub_mm = max(stub_mm, min(other_dists))
+                if stub_mm > 1.5:
+                    findings.append(_make_finding(
+                        'esd_path', 'CRITICAL', 'ES-003',
+                        title=f'ESD/TVS {ref} stub exceeds 1.5 mm limit ({stub_mm:.2f} mm)',
+                        description=(
+                            f'ESD/TVS {ref} sits {stub_mm:.2f}mm off the {nearest_conn} -> {ic_ref} signal path '
+                            f'(limit <= 1.5 mm). A T-stub adds parasitic inductance (~0.7 nH/mm) that degrades ESD clamping.'
+                        ),
+                        components=[ref, nearest_conn, ic_ref],
+                        nets=common_nets[:5],
+                        recommendation=(
+                            f'Route the signal flow-through directly across the {ref} pad so the TVS stub is <= 1.5 mm.'
+                        ),
+                        standard_ref='TI SZZA009 / immunity-esd-eft.md',
+                        schema_era='v3.0',
+                    ))
 
         # ES-001: Check distance (trace length proxy)
         if min_conn_dist > 15 and not nearest_dnp:
@@ -4835,6 +5111,7 @@ def run_all_checks(schematic: Optional[Dict], pcb: Optional[Dict],
         all_findings.extend(check_return_path_coverage(pcb))
         all_findings.extend(check_ground_zone_coverage(pcb))
         all_findings.extend(check_ground_domains(pcb))
+        all_findings.extend(check_in1_gnd_plane_purity(pcb, net_id_map))
         all_findings.extend(check_decoupling_distance(pcb))
         all_findings.extend(check_missing_decoupling(pcb, schematic))
         all_findings.extend(check_decoupling_via_distance(pcb))
@@ -4843,6 +5120,7 @@ def run_all_checks(schematic: Optional[Dict], pcb: Optional[Dict],
         all_findings.extend(check_clock_routing(pcb, schematic))
         all_findings.extend(check_clock_near_connector(pcb, schematic, net_id_map))
         all_findings.extend(check_crystal_guard_ring(pcb, schematic))
+        all_findings.extend(check_rf_xtal_keepout(pcb, schematic, net_id_map))
         all_findings.extend(check_via_stitching(pcb, schematic))
         all_findings.extend(check_stackup(pcb))
         all_findings.extend(estimate_cavity_resonances(pcb))
@@ -4881,3 +5159,85 @@ def run_all_checks(schematic: Optional[Dict], pcb: Optional[Dict],
         all_findings.extend(check_inductor_leakage(pcb, schematic))
 
     return filter_by_severity(all_findings, severity_threshold)
+
+
+HARD_GATE_RULES = {'GP-002', 'GP-006', 'ES-003', 'RF-001', 'CK-005'}
+
+
+def has_hard_failures(findings: List[Dict]) -> bool:
+    """Return True if any unsuppressed finding is error-severity or a hard EMC/immunity gate rule."""
+    for f in findings:
+        if not isinstance(f, dict) or f.get('suppressed'):
+            continue
+        if normalize_severity(f.get('severity')) == 'error' or f.get('rule_id') in HARD_GATE_RULES:
+            return True
+    return False
+
+
+def main(argv=None) -> int:
+    import argparse
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(
+        description='SKR Tek EMC, Immunity & Return-Path Blocking Gate (emc_rules.py)'
+    )
+    parser.add_argument('--pcb', required=True, help='PCB analyzer JSON (from analyze_pcb.py --full)')
+    parser.add_argument('--schematic', default=None, help='Schematic analyzer JSON (optional)')
+    parser.add_argument('--config', default=None, help='Path to unified .kicad-happy.json config')
+    parser.add_argument('--standard', default='fcc-class-b', help='EMC target standard')
+    parser.add_argument('--severity', default='all', help='Minimum severity to display (all, error, warning, info)')
+    parser.add_argument('--json', dest='json_out', default=None, help='Optional output JSON path')
+    args = parser.parse_args(argv)
+
+    with open(args.pcb, 'r', encoding='utf-8') as f:
+        pcb = json.load(f)
+    schematic = None
+    if args.schematic:
+        with open(args.schematic, 'r', encoding='utf-8') as f:
+            schematic = json.load(f)
+
+    kicad_scripts = str(Path(__file__).resolve().parent.parent.parent / 'kicad' / 'scripts')
+    if kicad_scripts not in sys.path:
+        sys.path.insert(0, kicad_scripts)
+
+    try:
+        from project_config import load_unified_config, apply_suppressions
+        search_dir = os.path.dirname(os.path.abspath(args.pcb))
+        cfg, _ = load_unified_config(search_dir, explicit_path=args.config)
+        suppressions = cfg.get('suppressions', [])
+    except Exception:
+        apply_suppressions = None
+        suppressions = []
+
+    findings = run_all_checks(schematic, pcb, standard=args.standard, severity_threshold='all')
+    if apply_suppressions and suppressions:
+        apply_suppressions(findings, suppressions)
+
+    display = filter_by_severity(findings, args.severity)
+    hard_fail = has_hard_failures(findings)
+
+    if args.json_out:
+        Path(args.json_out).write_text(json.dumps({
+            'hard_failure': hard_fail,
+            'total_findings': len(display),
+            'findings': display,
+        }, indent=2), encoding='utf-8')
+
+    print(f"EMC Immunity & Return-Path Gate: {len(display)} finding(s)")
+    for f in display:
+        sev = str(f.get('severity', 'info')).upper()
+        sup = ' [SUPPRESSED]' if f.get('suppressed') else ''
+        print(f"  [{sev}] {f.get('rule_id', '?')}: {f.get('summary', '')}{sup}")
+
+    if hard_fail:
+        print("\n[GATE BLOCKED] Hard EMC/immunity/return-path failure(s) detected.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    import sys
+    sys.exit(main())

@@ -217,5 +217,6 @@ The `--market` flag maps markets to all applicable standards: `us`, `eu`, `autom
 ## SKR Tek Phase Fence
 - **Scope:** Phase 3 (placement/keepouts) and Phase 4 (return paths, planes, and isolation audit) ONLY.
 
-- **Mandatory v2.1 Reference:** Read `references/mixed-signal-immunity-rf.md` before executing this phase.
+- **Mandatory v3.0 References:** Read `references/mixed-signal-grounding.md`, `references/immunity-esd-eft.md`, and `references/rf-wireless-crystal.md` before executing this phase.
+- **Blocking Phase 4 Gate:** Run `python .agents/skills/emc/scripts/emc_rules.py --schematic sch.json --pcb pcb.json --config .kicad-happy.json`; any non-zero exit code halts Phase 4.
 

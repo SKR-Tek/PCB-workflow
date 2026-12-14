@@ -12,7 +12,36 @@ from shapely.ops import unary_union
 PACK = os.path.abspath(sys.argv[1]) + os.sep if len(sys.argv) > 1 else os.getcwd() + os.sep
 B = json.load(open(os.environ.get('BOARD', PACK + 'board.json')))
 NL = json.load(open(PACK + 'netlist.json')) if os.path.exists(PACK + 'netlist.json') else dict(components={}, nets={})
-CFG = json.load(open(PACK + 'review_config.json')) if os.path.exists(PACK + 'review_config.json') else {}
+
+
+def _load_pack_config(pack_dir: str):
+    """Load unified .kicad-happy.json first, falling back to legacy review_config.json."""
+    kicad_scripts = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'kicad', 'scripts'))
+    if os.path.isdir(kicad_scripts) and kicad_scripts not in sys.path:
+        sys.path.insert(0, kicad_scripts)
+
+    happy_path = os.path.join(pack_dir, '.kicad-happy.json')
+    rev_path = os.path.join(pack_dir, 'review_config.json')
+    target = happy_path if os.path.exists(happy_path) else (rev_path if os.path.exists(rev_path) else None)
+    if not target:
+        return {}, 'industrial', {}
+
+    try:
+        from project_config import load_config_from_path, get_profile_thresholds, _deep_merge, DEFAULT_CONFIG
+        import copy
+        raw = load_config_from_path(target)
+        cfg = _deep_merge(copy.deepcopy(DEFAULT_CONFIG), raw)
+        prof_name, prof = get_profile_thresholds(cfg)
+        return cfg, prof_name, prof
+    except Exception:
+        with open(target, 'r', encoding='utf-8-sig') as f:
+            cfg = json.load(f)
+        prof_name = cfg.get('active_profile', 'industrial')
+        prof = (cfg.get('profiles') or {}).get(prof_name, {})
+        return cfg, prof_name, prof
+
+
+CFG, PROFILE_NAME, PROFILE = _load_pack_config(PACK)
 
 
 def _diff_pairs(cfg):

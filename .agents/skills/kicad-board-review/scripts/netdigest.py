@@ -139,9 +139,22 @@ for n, nodes in sorted(nets.items(), key=lambda kv: natkey(kv[0])):
               'unprogrammed and unpowered (both datasheets\' pin default states), or add a pull to the safe level' % (
                   n, ', '.join('%s.%s %s' % x for x in ics)))
 out += ['### Control lines between ICs with no pull (reset-state decision needed)', ''] + (['- ' + x for x in a5] or ['- none flagged (names are a prompt: also check unnamed strobes and selects)']) + ['']
-# LED series resistor power at the rail voltage (rail voltage from the net name, or review_config.json "rail_voltages")
-cfg = json.load(open(R + 'review_config.json')) if os.path.exists(R + 'review_config.json') else {}
-RV = cfg.get('rail_voltages', {})
+# LED series resistor power at the rail voltage (rail voltage from the net name, or unified config "rail_voltages" / "analysis.power_rails.voltage_overrides")
+_cfg_path = R + '.kicad-happy.json' if os.path.exists(R + '.kicad-happy.json') else (
+    R + 'review_config.json' if os.path.exists(R + 'review_config.json') else None)
+if _cfg_path:
+    _kicad_scripts = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'kicad', 'scripts'))
+    if os.path.isdir(_kicad_scripts) and _kicad_scripts not in sys.path:
+        sys.path.insert(0, _kicad_scripts)
+    try:
+        from project_config import load_config_from_path
+        cfg = load_config_from_path(_cfg_path)
+    except Exception:
+        cfg = json.load(open(_cfg_path, encoding='utf-8-sig'))
+else:
+    cfg = {}
+RV = dict(cfg.get('rail_voltages', {}) or {})
+RV.update(((cfg.get('analysis') or {}).get('power_rails') or {}).get('voltage_overrides', {}) or {})
 def volts(n):
     if n in RV: return float(RV[n])
     m = re.search(r'(\d+)V(\d+)?', n.replace('+', ''))

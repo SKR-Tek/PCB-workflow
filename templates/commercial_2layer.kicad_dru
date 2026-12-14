@@ -1,0 +1,23 @@
+﻿(version 1)
+# SKR Tek Profile: Generic 2-Layer Commercial (CM-Agnostic IPC Class 2)
+
+(rule "Track_And_Clearance_2L"
+  (constraint track_width (min 0.15mm))
+  (constraint clearance (min 0.15mm)))
+
+(rule "Via_And_Annular_2L"
+  (condition "A.Type == 'Via'")
+  (constraint hole_size (min 0.30mm))
+  (constraint via_diameter (min 0.60mm))
+  (constraint annular_width (min 0.15mm)))
+
+(rule "Holes_And_Edge_2L"
+  (constraint hole_clearance (min 0.254mm))
+  (constraint hole_to_hole (min 0.50mm))
+  (constraint edge_clearance (min 0.40mm)))
+
+(rule "Silkscreen_2L"
+  (layer "?.Silkscreen")
+  (constraint silk_clearance (min 0.15mm))
+  (constraint text_height (min 0.80mm))
+  (constraint text_thickness (min 0.15mm)))

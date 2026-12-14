@@ -18,6 +18,7 @@ Zero external dependencies — stdlib only.
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -25,7 +26,7 @@ import re
 from fnmatch import fnmatch
 import sys
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # standalone load by file path (harness spec_from_file_location, docs)
 if str(Path(__file__).parent) not in sys.path:
@@ -42,19 +43,57 @@ from kicad_core.netnames import configured_rail_voltage, rail_matches
 # ---------------------------------------------------------------------------
 
 CONFIG_FILENAME = '.kicad-happy.json'
+LEGACY_REVIEW_CONFIG_FILENAME = 'review_config.json'
 
 # Recognized values for validated fields
 VALID_SUPPLIERS = {'digikey', 'mouser', 'lcsc', 'element14'}
 VALID_BOM_GROUP_BY = {'value', 'mpn', 'value+footprint'}
 VALID_DIFF_THRESHOLDS = {'all', 'minor', 'major', 'breaking'}
+VALID_CM_FORMATS = {'gerber', 'excellon', 'ipcd356', 'odb', 'ipc2581'}
 
 # Top-level keys whose list values are concatenated across layers
 # instead of replaced.  All other lists use closer-wins semantics.
 _ADDITIVE_KEYS = {'suppressions'}
 
+DEFAULT_PROFILES: Dict[str, Dict[str, Any]] = {
+    'prototype': {
+        'mlcc_voltage_derating_max': 0.70,
+        'resistor_power_derating_max': 0.70,
+        'min_tht_clearance_mm': 0.35,
+        'min_tp_diameter_mm': 1.00,
+        'min_tp_count': 3,
+        'mlcc_hole_keepout_mm': 2.00,
+        'mlcc_edge_keepout_mm': 1.50,
+        'max_jlc_extended_parts': 12,
+        'enforce_top_only_smd': True,
+        'require_eco_signoff': False,
+        'require_3d_cpl_preview': False,
+        'require_avl_second_source': False,
+        'target_cm_formats': ['gerber', 'excellon', 'ipcd356'],
+    },
+    'industrial': {
+        'mlcc_voltage_derating_max': 0.50,
+        'resistor_power_derating_max': 0.50,
+        'min_tht_clearance_mm': 0.50,
+        'min_tp_diameter_mm': 1.20,
+        'min_tp_count': 3,
+        'mlcc_hole_keepout_mm': 3.00,
+        'mlcc_edge_keepout_mm': 1.50,
+        'max_jlc_extended_parts': 7,
+        'enforce_top_only_smd': True,
+        'require_eco_signoff': True,
+        'require_3d_cpl_preview': True,
+        'require_avl_second_source': True,
+        'target_cm_formats': ['gerber', 'excellon', 'ipcd356', 'odb', 'ipc2581'],
+    },
+}
+
 # Default project config (used when no file found)
 DEFAULT_CONFIG: Dict[str, Any] = {
     'version': 1,
+    'workflow_version': '3.0',
+    'active_profile': 'industrial',
+    'profiles': copy.deepcopy(DEFAULT_PROFILES),
     'project': {},
     'suppressions': [],
     'preferred_suppliers': [],
@@ -155,9 +194,9 @@ def load_config(search_dir: str) -> Dict[str, Any]:
     """
     paths = _discover_config_paths(search_dir)
     if not paths:
-        return dict(DEFAULT_CONFIG)
+        return copy.deepcopy(DEFAULT_CONFIG)
 
-    merged = dict(DEFAULT_CONFIG)
+    merged = copy.deepcopy(DEFAULT_CONFIG)
     for path in paths:
         layer = _load_and_validate(path)
         if layer is not None:
@@ -172,12 +211,60 @@ def load_config_from_path(path: str) -> Dict[str, Any]:
     No cascading — loads only the specified file.
     """
     if not path:
-        return dict(DEFAULT_CONFIG)
+        return copy.deepcopy(DEFAULT_CONFIG)
     if not os.path.isfile(path):
         print(f"Warning: config file not found: {path}; using built-in defaults", file=sys.stderr)
-        return dict(DEFAULT_CONFIG)
+        return copy.deepcopy(DEFAULT_CONFIG)
     cfg = _load_and_validate(path)
-    return cfg if cfg is not None else dict(DEFAULT_CONFIG)
+    return cfg if cfg is not None else copy.deepcopy(DEFAULT_CONFIG)
+
+
+def load_unified_config(search_dir: str, explicit_path: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
+    """Load the unified config, merging onto DEFAULT_CONFIG.
+
+    Checks explicit_path first, then .kicad-happy.json discovery from search_dir,
+    with a deprecation fallback to legacy review_config.json in search_dir.
+    Returns (config_dict, source_description).
+    """
+    if explicit_path:
+        if os.path.isfile(explicit_path):
+            layer = _load_and_validate(explicit_path)
+            if layer is not None:
+                return _deep_merge(copy.deepcopy(DEFAULT_CONFIG), layer), explicit_path
+        else:
+            print(f"Warning: config file not found: {explicit_path}; using built-in defaults", file=sys.stderr)
+        return copy.deepcopy(DEFAULT_CONFIG), "defaults"
+
+    paths = _discover_config_paths(search_dir)
+    if paths:
+        return load_config(search_dir), paths[-1]
+
+    legacy = os.path.join(os.path.abspath(search_dir), LEGACY_REVIEW_CONFIG_FILENAME)
+    if os.path.isfile(legacy):
+        print(f"Warning: {legacy} is deprecated; migrate settings to {CONFIG_FILENAME}", file=sys.stderr)
+        layer = _load_and_validate(legacy)
+        if layer is not None:
+            return _deep_merge(copy.deepcopy(DEFAULT_CONFIG), layer), f"{legacy} (legacy)"
+
+    return copy.deepcopy(DEFAULT_CONFIG), "defaults"
+
+
+def get_profile_thresholds(config: Optional[Dict[str, Any]],
+                           profile: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
+    """Return (active_profile_name, resolved_thresholds_dict) from unified config."""
+    cfg = config if isinstance(config, dict) else {}
+    active = profile or cfg.get('active_profile') or 'industrial'
+    if not isinstance(active, str) or not active.strip():
+        active = 'industrial'
+    active = active.strip()
+
+    base_prof = copy.deepcopy(DEFAULT_PROFILES.get(active, DEFAULT_PROFILES['industrial']))
+    cfg_profiles = cfg.get('profiles')
+    if isinstance(cfg_profiles, dict):
+        override_prof = cfg_profiles.get(active)
+        if isinstance(override_prof, dict):
+            base_prof = _deep_merge(base_prof, override_prof)
+    return active, base_prof
 
 
 def resolve_config(explicit_path: Optional[str], search_dir: str) -> ResolvedConfig:
@@ -399,6 +486,51 @@ def _load_and_validate(path: str) -> Optional[Dict[str, Any]]:
             for key, ok, expected in checks:
                 if key in raw_intent and not ok(raw_intent[key]):
                     _wrong_type(raw_intent, key, f'design_intent.{key}', expected)
+
+    # Validate unified SKR Tek workflow profile fields
+    if 'workflow_version' in cfg and not isinstance(cfg['workflow_version'], str):
+        _wrong_type(cfg, 'workflow_version', 'workflow_version', 'a string')
+    if 'active_profile' in cfg and not isinstance(cfg['active_profile'], str):
+        _wrong_type(cfg, 'active_profile', 'active_profile', 'a string')
+    if 'profiles' in cfg:
+        raw_profiles = cfg['profiles']
+        if not isinstance(raw_profiles, dict):
+            _wrong_type(cfg, 'profiles', 'profiles', 'an object')
+        else:
+            def _is_num(v):
+                return isinstance(v, (int, float)) and not isinstance(v, bool)
+            num_keys = (
+                'mlcc_voltage_derating_max',
+                'resistor_power_derating_max',
+                'min_tht_clearance_mm',
+                'min_tp_diameter_mm',
+                'min_tp_count',
+                'mlcc_hole_keepout_mm',
+                'mlcc_edge_keepout_mm',
+                'max_jlc_extended_parts',
+            )
+            bool_keys = (
+                'enforce_top_only_smd',
+                'require_eco_signoff',
+                'require_3d_cpl_preview',
+                'require_avl_second_source',
+            )
+            for pname, pdata in list(raw_profiles.items()):
+                if not isinstance(pdata, dict):
+                    _wrong_type(raw_profiles, pname, f'profiles.{pname}', 'an object')
+                    continue
+                for nk in num_keys:
+                    if nk in pdata and not _is_num(pdata[nk]):
+                        _wrong_type(pdata, nk, f'profiles.{pname}.{nk}', 'a number')
+                for bk in bool_keys:
+                    if bk in pdata and not isinstance(pdata[bk], bool):
+                        _wrong_type(pdata, bk, f'profiles.{pname}.{bk}', 'a boolean')
+                if 'target_cm_formats' in pdata:
+                    tcf = pdata['target_cm_formats']
+                    if not isinstance(tcf, list) or not all(isinstance(x, str) for x in tcf):
+                        _wrong_type(pdata, 'target_cm_formats',
+                                    f'profiles.{pname}.target_cm_formats',
+                                    'a list of strings')
 
     return cfg
 

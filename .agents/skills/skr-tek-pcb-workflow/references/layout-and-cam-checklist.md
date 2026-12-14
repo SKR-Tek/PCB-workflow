@@ -55,12 +55,22 @@
 
 ---
 
-## 4. KiCad 10 CAM & Release Verification (Phase 5)
+## 4. KiCad 10 CAM & Blocking Release Verification (Phase 3–5 Gates)
 
-1. **Refill Zones + Full DRC with Parity:** Run `kicad-cli pcb drc --refill-zones --schematic-parity --severity-all --format json` -> must exit clean (`0` errors, `0` unconnected pads, `0` schematic parity mismatches).
-2. **Variant-Locked Exports (`kicad-cli jobset`):**
-   - `JLCPCB_PCBA` variant (`--no-dnp`): Gerbers (all copper, mask, paste, silk, Edge.Cuts), Excellon drill files, `JLCPCB_CPL.csv`, `JLCPCB_Economy_PCBA_BOM.csv`.
-   - `FULL_ASSEMBLED` variant: Full BOM, 3D PDF, STEP model.
-   - `India_DNP` filtered **Interactive HTML BOM (`iBOM`)** + `India_Local_DNP_BOM.csv`.
-3. **Visual CAM Inspection:** Inspect final Gerbers in KiCad Gerber Viewer (check drill alignment, plane fills, copper-to-edge clearance, layer order markers).
-4. **JLCPCB 3D Preview Sign-Off:** Upload Gerbers + BOM + CPL to JLCPCB and visually verify **rotation & Pin-1 polarity** on every IC, diode, LED, polarized cap, and connector (correcting LCSC footprint rotation offsets in CPL before checkout).
+> **Hard Halt Policy:** Every automated script below MUST exit with code `0`. Any non-zero exit code immediately halts phase advancement.
+
+1. **Pre-Route KLC & Critical-Net Lock Gates (Phase 3):**
+   - Run `.\scripts\run_klc_gate.ps1` on project custom symbols/footprints (must exit `0`).
+   - Apply `templates\*.kicad_dru` to `<project>.kicad_dru`.
+   - Lock (`L`) all critical net classes (`Power`, `Buck`/`LX`/`FB`, `Analog`/`RTD`, `USB_90E`, `XTAL`/`RF`) before Freerouting and verify with `python .agents/skills/skr-tek-pcb-workflow/scripts/check_manual_routes.py <board.kicad_pcb>` (exits `1` if any critical net is unlocked/violated; add `--strict` before Phase 4).
+2. **Refill Zones + Full DRC with Parity + Sanity Audit (Phases 3, 4, 5):**
+   - Run `kicad-cli pcb drc --refill-zones --schematic-parity --severity-all --format json` -> must exit clean (`0` errors, `0` unconnected pads, `0` schematic parity mismatches).
+   - Run `& "C:\Program Files\KiCad\10.0\bin\python.exe" scripts\audit_netlist_sanity.py <board.kicad_pcb> --config .kicad-happy.json` -> must exit `0` (`In1.Cu` 0 signal tracks, `B.Cu` active SMD ban, courtyard overlaps, THT clearances, DFT test points, MLCC flex keepout).
+   - Run `python .agents/skills/emc/scripts/emc_rules.py --schematic sch.json --pcb pcb.json --config .kicad-happy.json` (Phase 4) -> must exit `0`.
+3. **CM-Agnostic & Variant-Locked Exports (`kicad-cli jobset` / CLI into `production_release/`):**
+   - `JLCPCB_PCBA` variant (`--no-dnp`): Gerbers (all copper, mask, paste, silk, Edge.Cuts), Excellon PTH/NPTH drill files, IPC-D-356 netlist (`*.d356`), ODB++ (`*_odb.zip`) AND/OR IPC-2581 (`*_ipc2581.xml`), `JLCPCB_CPL.csv`, `JLCPCB_Economy_PCBA_BOM.csv` (with `Alternate_MPN`/`AVL` in `industrial` mode).
+   - `FULL_ASSEMBLED` variant: Full BOM, `F.Fab` fabrication + assembly PDFs, 3D PDF, STEP model.
+   - `India_DNP` filtered **Interactive HTML BOM (`iBOM`)** + `India_Local_DNP_BOM.csv` (`split_bom_arbitrage.py`).
+4. **Blocking Phase 5 Release Gate:**
+   - Run `python .agents/skills/kicad/scripts/fab_release_gate.py --schematic sch.json --pcb pcb.json --gerbers gerbers.json --release-dir production_release --config .kicad-happy.json --text` -> must exit `0` (verifies Gerbers + drills, `.d356`, ODB++/IPC-2581, BOM + AVL, 1:1 CPL parity, fab/assembly PDFs).
+5. **Visual CAM & CM 3D Preview Sign-Off:** Inspect final Gerbers in KiCad Gerber Viewer, upload Gerbers + BOM + CPL to target CM (e.g., JLCPCB), and visually verify **rotation & Pin-1 polarity** on every IC, diode, LED, polarized cap, and connector before checkout.

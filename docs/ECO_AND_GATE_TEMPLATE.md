@@ -1,7 +1,7 @@
 ﻿# SKR Tek — Engineering Change Order (ECO) & Phase-Gate Log
 
 - **Project:** `<PROJECT_NAME>`
-- **Profile:** `industrial` / `prototype` (from `review_config.json`)
+- **Profile:** `industrial` / `prototype` (from `.kicad-happy.json`)
 - **Fab Stackup:** 4-Layer `JLC04161H-7628` (Top-Only Economic PCBA)
 
 ## Phase Gate Sign-Off Matrix

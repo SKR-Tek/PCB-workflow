@@ -179,7 +179,18 @@ def starter_config(t, nl):
 def load(pack):
     pack = os.path.abspath(pack) + os.sep
     nl = json.load(open(pack + 'netlist.json'))
-    cfg = json.load(open(pack + 'review_config.json')) if os.path.exists(pack + 'review_config.json') else {}
+    cfg_path = pack + '.kicad-happy.json' if os.path.exists(pack + '.kicad-happy.json') else (
+        pack + 'review_config.json' if os.path.exists(pack + 'review_config.json') else None)
+    cfg = {}
+    if cfg_path:
+        kicad_scripts = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'kicad', 'scripts'))
+        if os.path.isdir(kicad_scripts) and kicad_scripts not in sys.path:
+            sys.path.insert(0, kicad_scripts)
+        try:
+            from project_config import load_config_from_path
+            cfg = load_config_from_path(cfg_path)
+        except Exception:
+            cfg = json.load(open(cfg_path, encoding='utf-8-sig'))
     return nl, cfg
 
 if __name__ == '__main__':

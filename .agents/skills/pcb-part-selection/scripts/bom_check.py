@@ -34,7 +34,7 @@ import argparse, collections, json, os, re, shutil, subprocess, sys, tempfile
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import jlcversion, sourcing  # noqa: E402
+import jlcversion, part_gate, sourcing  # noqa: E402
 
 SIZES = ['01005', '0201', '0402', '0603', '0805', '1206']
 
@@ -178,6 +178,10 @@ def main():
     ap.add_argument('--netlist', help='use this kicadxml netlist instead of exporting one from the schematic')
     ap.add_argument('--no-derived', action='store_true', help='skip the design-values.json check')
     ap.add_argument('--no-local-datasheets', action='store_true', help='skip the check that every IC datasheet is saved in the project')
+    ap.add_argument('--config', help='Path to unified .kicad-happy.json config')
+    ap.add_argument('--profile', choices=('prototype', 'industrial'), help='Override active profile from config')
+    ap.add_argument('--bom-csv', help='Optional BOM CSV for MLCC/resistor derating and AVL second-source checks')
+    ap.add_argument('--enforce-avl', action='store_true', help='Require Alternate_MPN/AVL on active/critical parts even without config')
     ap.add_argument('--json', help='also write results here')
     a = ap.parse_args()
     try:
@@ -231,11 +235,36 @@ def main():
     for e in ctx.get('exceptions') or []:
         if e.get('lcsc') not in used:
             print('note: stock-policy exception for %s is not in the BOM any more: remove it from sourcing.json' % e.get('lcsc'))
+
+    sch_dir = os.path.dirname(os.path.abspath(a.sch))
+    cfg_found, prof_name, thresholds, rv = part_gate.load_profile_gate_config(sch_dir, a.config, a.profile)
+    recs = part_gate.records_from_bom_csv(a.bom_csv) if a.bom_csv else part_gate.records_from_netlist_xml(xmlp)
+    enforce_avl = bool(a.enforce_avl or a.bom_csv or cfg_found)
+    d_blockers, d_warnings, d_counts = part_gate.check_part_derating_and_avl(
+        recs, thresholds, profile_name=prof_name, rail_voltages=rv, enforce_avl=enforce_avl
+    )
+    print('\nDerating & AVL Gate (profile=%s): %d MLCCs, %d resistors, %d active/critical AVL checks' % (
+        prof_name, d_counts['mlcc_checked'], d_counts['resistor_checked'], d_counts['avl_checked']))
+    for w in d_warnings:
+        print('  [WARN] ' + w)
+    for b in d_blockers:
+        print('  [FAIL] ' + b)
+    problems += len(d_blockers)
+
+    max_ext = thresholds.get('max_jlc_extended_parts')
+    ext_count = sum('extended' in r['flags'] for r in rows)
+    if cfg_found and isinstance(max_ext, (int, float)) and ext_count > int(max_ext):
+        msg = 'EXTENDED_PARTS_LIMIT: %d extended parts > max %d for profile %s' % (ext_count, int(max_ext), prof_name)
+        print('  [FAIL] ' + msg)
+        d_blockers.append(msg)
+        problems += 1
+
     print('Also check by hand: the LCSC part really matches the symbol (value, voltage, package, pinout) - a valid number can still be the wrong part.')
     if a.json:
         json.dump(dict(parts=rows, missing_lcsc=missing, boards=ctx['boards'], region=ctx['region'], assembler=ctx['assembler'],
                        date=sourcing.today(), sourcing=ctx['source'], stale_derived=stale,
-                       no_local_datasheet=[r for r, _ in nolocal]), open(a.json, 'w'), indent=1)
+                       no_local_datasheet=[r for r, _ in nolocal],
+                       derating_avl_blockers=d_blockers, profile=prof_name), open(a.json, 'w'), indent=1)
     sys.exit(1 if problems else 0)
 
 

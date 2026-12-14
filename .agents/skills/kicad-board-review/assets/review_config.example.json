@@ -1,5 +1,62 @@
 {
-  "_comment": "Example per-board analysis config for a hypothetical board: a 12 V input on J1 (net VIN) through fuse F1 onto +12V, which feeds output connectors J2-J5 and a 5 V buck U2 (output inductor L1); a 3.3 V buck U3 (output inductor L2) feeds the MCU U1 and a radio module U4. Every ref, pad and net here is a placeholder: replace them with your own board's, after reading netlist.md, and delete entries that do not apply. Regexes match KiCad net names exactly as they appear in netlist.md (sheet-local nets look like /Power/NAME); the first matching rule wins. Power runs: the source pad is held at 0 V and each sink draws its amps; negative amps inject current (ground returns). Optional per run: h (grid pitch, mm) and region [x0, y0, x1, y1] (only copper inside the box is solved). rail_voltages gives the voltage of rails whose name does not contain it. diff_pairs: {\"nets\": [P, N], \"target_ohm\": differential impedance} or the short form [P, N] (no target); other keys are an error. thermal: the heat-source table and the thermal solve (format in scripts/heat.py); h_W_m2K follows the enclosure: \"enclosed\" (5 / 7 / 10 W/m^2K per face, a closed box, as this hypothetical board is) or \"bare\" (9 / 12 / 16, a bare board in still room air) - ask the user which. Corners name the operating points that bound the heat; a current is a number, a name defined in the corner, {\"run\": power run} or {\"path_budget\": a file written by pcb-power-supply path_budget.py --json, \"source\", \"R_corner\"}. Any value can be per corner ({\"full_load\": x}); a corner missing from such a dict is UNKNOWN there. psi_jb / theta_jc and the limits come from each part's datasheet; the numbers below are illustrative, not data.",
+  "_comment": "Unified canonical .kicad-happy.json / board-review config example. Every ref, pad and net below is a placeholder: replace them with your own board's after reading netlist.md, and delete entries that do not apply. Profiles (prototype / industrial) govern blocking derating, DFT, clearance, and CM-agnostic release thresholds across project_config.py, kicad-board-review, pcb-part-selection, and audit_netlist_sanity.py.",
+  "version": 1,
+  "workflow_version": "3.0",
+  "active_profile": "industrial",
+  "profiles": {
+    "prototype": {
+      "mlcc_voltage_derating_max": 0.70,
+      "resistor_power_derating_max": 0.70,
+      "min_tht_clearance_mm": 0.35,
+      "min_tp_diameter_mm": 1.00,
+      "min_tp_count": 3,
+      "mlcc_hole_keepout_mm": 2.00,
+      "mlcc_edge_keepout_mm": 1.50,
+      "max_jlc_extended_parts": 12,
+      "enforce_top_only_smd": true,
+      "require_eco_signoff": false,
+      "require_3d_cpl_preview": false,
+      "require_avl_second_source": false,
+      "target_cm_formats": ["gerber", "excellon", "ipcd356"]
+    },
+    "industrial": {
+      "mlcc_voltage_derating_max": 0.50,
+      "resistor_power_derating_max": 0.50,
+      "min_tht_clearance_mm": 0.50,
+      "min_tp_diameter_mm": 1.20,
+      "min_tp_count": 3,
+      "mlcc_hole_keepout_mm": 3.00,
+      "mlcc_edge_keepout_mm": 1.50,
+      "max_jlc_extended_parts": 7,
+      "enforce_top_only_smd": true,
+      "require_eco_signoff": true,
+      "require_3d_cpl_preview": true,
+      "require_avl_second_source": true,
+      "target_cm_formats": ["gerber", "excellon", "ipcd356", "odb", "ipc2581"]
+    }
+  },
+  "project": {
+    "name": "Example Industrial Controller",
+    "ambient_temperature_c": 45
+  },
+  "preferred_suppliers": ["lcsc", "digikey"],
+  "bom": {
+    "field_priority": ["LCSC_Part", "LCSC", "MPN", "Alternate_MPN"],
+    "group_by": "value+footprint"
+  },
+  "suppressions": [],
+  "analysis": {
+    "output_dir": "analysis",
+    "retention": 0,
+    "auto_diff": true,
+    "track_in_git": false,
+    "diff_threshold": "major",
+    "power_rails": {
+      "ignore": [],
+      "flag": [],
+      "voltage_overrides": {}
+    }
+  },
   "ground_nets": ["GND"],
   "net_classes": [
     {"match": "^(USB_D[+-]|/?USB_)", "class": "usb"},

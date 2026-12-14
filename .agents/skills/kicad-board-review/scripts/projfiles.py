@@ -25,7 +25,8 @@ import sys
 KNOWN = {
     'pin-decisions.json': 'decision per unused / strapped pin (nc_audit.py --notes)',
     'drc-accept.json': 'named DRC exemptions with reasons (check.sh --accept)',
-    'review_config.json': 'board review analysis config (make_pack.sh)',
+    '.kicad-happy.json': 'unified project, profile, and board-review config (project_config.py / make_pack.sh)',
+    'review_config.json': 'legacy board review analysis config (deprecated; merged into .kicad-happy.json)',
     'reference-parts.json': "parts each IC's datasheet typical application requires (refparts.py)",
     'kicad-skills.lock': 'the kicad-skills revision this project builds with (skills_rev.py)',
     'field-exemptions.json': 'named exemptions from the part-field check, with reasons (partfields.py --accept)',

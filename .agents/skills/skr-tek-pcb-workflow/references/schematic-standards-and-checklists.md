@@ -62,7 +62,15 @@
 
 ### 1.5 KiCad 10 Variant & BOM Metadata Fields
 Every schematic symbol must carry populated fields before Phase 2 exit:
-`Reference`, `Value`, `Footprint`, `Datasheet`, `MPN`, `Manufacturer`, `LCSC_Part`, `JLC_Tier` (`Basic` | `Preferred` | `Extended` | `DNP_India` | `Mech_OnlyScrews`), `Source_Vendor` (`JLCPCB` | `Robu.in` | `Robocraze` | `OnlyScrews`), `DNP` (managed via KiCad 10 variants `JLCPCB_PCBA` and `FULL_ASSEMBLED`).
+`Reference`, `Value`, `Footprint`, `Datasheet`, `MPN`, `Alternate_MPN` *(mandatory on active/critical parts in `industrial` profile)*, `Manufacturer`, `LCSC_Part`, `JLC_Tier` (`Basic` | `Preferred` | `Extended` | `DNP_India` | `Mech_OnlyScrews`), `Source_Vendor` (`JLCPCB` | `Robu.in` | `Robocraze` | `OnlyScrews`), `DNP` (managed via KiCad 10 variants `JLCPCB_PCBA` and `FULL_ASSEMBLED`).
+
+### 1.6 Blocking Phase 1 & Phase 2 Automated Gates (Halt on Non-Zero Exit)
+Before advancing past Phase 1 or Phase 2, execute all applicable gates and **halt immediately on any non-zero exit code**:
+- **Phase 1 (Part & Derating Gate):** `python .agents/skills/pcb-part-selection/scripts/part_gate.py --bom-csv <bom.csv> --config .kicad-happy.json` and `python .agents/skills/skr-tek-pcb-workflow/scripts/split_bom_arbitrage.py <bom.csv> --qty <N>`
+- **Phase 2 (ERC, BOM & Raw-Netlist Sanity Gate):**
+  1. `kicad-cli sch erc --severity-all --format json -o erc.json <root.kicad_sch>` (`Errors: 0`)
+  2. `python .agents/skills/pcb-part-selection/scripts/bom_check.py <root.kicad_sch> --config .kicad-happy.json` (stock, local datasheets, MLCC voltage derating, resistor power derating, `Alternate_MPN` / `AVL` check)
+  3. `& "C:\Program Files\KiCad\10.0\bin\python.exe" scripts\audit_netlist_sanity.py <board.kicad_pcb> --config .kicad-happy.json` (orphan R/C nets, missing CS/RST/EN/BOOT pull-ups, diode polarity)
 
 ---
 

@@ -9,7 +9,7 @@
 ## v2.1 Additions (Lean Production Guardrails — 16 Skills Preserved)
 - **Complete Phase Prompts:** Use `prompts/phase1_architecture.md` through `prompts/phase5_release.md` in fresh sessions at every phase gate.
 - **Distilled Engineering References (Auto-loaded inside existing skills):**
-  - `.agents/skills/emc/references/mixed-signal-immunity-rf.md` (ADI MT-031 + TI SZZA009/ST AN1709 + Espressif RF/crystal rules)
+  - `.agents/skills/emc/references/mixed-signal-grounding.md`, `immunity-esd-eft.md`, and `rf-wireless-crystal.md` (ADI MT-031 + TI SZZA009/ST AN1709 + Espressif RF/crystal rules)
   - `.agents/skills/pcb-part-selection/references/derating-commercial-industrial.md` (Commercial/Industrial component derating table)
   - `.agents/skills/pcb-dfc-dfa/references/dft-pogo-checklist.md` (Single-side pogo test-point DFT + custom-part KLC QA)
 - **Automated Courtyard & Pull-Up Gate:** Run `scripts/audit_netlist_sanity.py` (v2.1) at Phase 2->3 and Phase 4 to catch courtyard overlaps, tight THT clearances (`< 0.50 mm`), orphan R/C nets, missing CS/EN/BOOT pull-ups, and inverted diodes.

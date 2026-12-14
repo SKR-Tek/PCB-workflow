@@ -1,20 +1,41 @@
 ﻿(version 1)
+# SKR Tek Profile: 4-Layer JLCPCB Economic (JLC04161H-7628, IPC Class 2)
 
-(rule "JLC_Min_Track_Clearance"
+(rule "Outer_Track_And_Clearance"
+  (layer outer)
   (constraint track_width (min 0.15mm))
   (constraint clearance (min 0.15mm)))
 
-(rule "JLC_Min_Via_Economic"
+(rule "Inner_Track_And_Clearance"
+  (layer inner)
+  (constraint track_width (min 0.127mm))
+  (constraint clearance (min 0.15mm)))
+
+(rule "Economic_Via_And_Annular"
+  (condition "A.Type == 'Via'")
   (constraint hole_size (min 0.30mm))
-  (constraint via_diameter (min 0.60mm)))
+  (constraint via_diameter (min 0.60mm))
+  (constraint annular_width (min 0.15mm)))
 
-(rule "JLC_Copper_To_Edge"
-  (constraint edge_clearance (min 0.30mm)))
+(rule "PTH_NPTH_Hole_Limits"
+  (constraint hole_size (min 0.30mm) (max 6.30mm))
+  (constraint hole_clearance (min 0.25mm))
+  (constraint hole_to_hole (min 0.50mm)))
 
-(rule "JLC_Silk_To_Mask"
-  (constraint silk_clearance (min 0.15mm)))
+(rule "Board_Edge_Clearance"
+  (constraint edge_clearance (min 0.35mm)))
 
-(rule "No_Signals_On_In1_GND"
+(rule "Silkscreen_Legibility_And_Mask"
+  (layer "?.Silkscreen")
+  (constraint silk_clearance (min 0.15mm))
+  (constraint text_height (min 0.80mm))
+  (constraint text_thickness (min 0.15mm)))
+
+(rule "No_Signals_On_In1_GND_Plane"
   (layer "In1.Cu")
   (condition "A.Type == 'Track'")
   (constraint disallow track))
+
+(rule "No_Via_In_SMD_Pad_Unplugged"
+  (condition "A.Type == 'Via' && B.Type == 'Pad' && B.Pad_Type == 'SMD'")
+  (constraint clearance (min 0.15mm)))

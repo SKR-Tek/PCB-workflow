@@ -1,0 +1,33 @@
+﻿(version 1)
+# SKR Tek Profile: 6-Layer Industrial (F.Cu / In1.Cu GND / In2.Cu Sig / In3.Cu Pwr / In4.Cu GND / B.Cu)
+
+(rule "Track_And_Clearance_6L"
+  (constraint track_width (min 0.127mm))
+  (constraint clearance (min 0.15mm)))
+
+(rule "Via_And_Annular_6L"
+  (condition "A.Type == 'Via'")
+  (constraint hole_size (min 0.25mm))
+  (constraint via_diameter (min 0.55mm))
+  (constraint annular_width (min 0.15mm)))
+
+(rule "Holes_And_Edge_6L"
+  (constraint hole_clearance (min 0.25mm))
+  (constraint hole_to_hole (min 0.50mm))
+  (constraint edge_clearance (min 0.50mm)))
+
+(rule "Silkscreen_6L"
+  (layer "?.Silkscreen")
+  (constraint silk_clearance (min 0.20mm))
+  (constraint text_height (min 0.80mm))
+  (constraint text_thickness (min 0.15mm)))
+
+(rule "No_Signals_On_Reference_GND_Planes"
+  (layer "In1.Cu")
+  (condition "A.Type == 'Track'")
+  (constraint disallow track))
+
+(rule "No_Signals_On_In4_GND_Plane"
+  (layer "In4.Cu")
+  (condition "A.Type == 'Track'")
+  (constraint disallow track))

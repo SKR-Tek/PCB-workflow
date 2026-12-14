@@ -33,10 +33,331 @@ design tool's top picks may have no stock at all. Run this on every candidate be
 and again right before ordering, and present every candidate to the user with its stock, region and date (the
 first output line). Results are a snapshot.
 """
-import argparse, http.client, os, re, sys, urllib.error, urllib.request
+import argparse, csv, http.client, os, re, sys, urllib.error, urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import sourcing  # noqa: E402
+
+_DEFAULT_PROFILES = {
+    'prototype': {
+        'mlcc_voltage_derating_max': 0.70,
+        'resistor_power_derating_max': 0.70,
+        'require_avl_second_source': False,
+    },
+    'industrial': {
+        'mlcc_voltage_derating_max': 0.50,
+        'resistor_power_derating_max': 0.50,
+        'require_avl_second_source': True,
+    },
+}
+_PKG_POWER_W = {
+    '0201': 0.05, '0402': 0.0625, '0603': 0.10, '0805': 0.125,
+    '1206': 0.25, '1210': 0.50, '2010': 0.75, '2512': 1.00,
+}
+_ACTIVE_CRITICAL_REF_RE = re.compile(r'^(U|IC|Q|D|Y|VR)\d', re.I)
+
+
+def load_profile_gate_config(search_dir=None, config_path=None, profile=None):
+    """Load unified .kicad-happy.json profile thresholds and rail voltage map.
+
+    Returns (found_explicit_or_file: bool, profile_name: str, thresholds: dict, rail_voltages: dict).
+    """
+    kicad_scripts = Path(__file__).resolve().parent.parent.parent / 'kicad' / 'scripts'
+    if kicad_scripts.is_dir() and str(kicad_scripts) not in sys.path:
+        sys.path.insert(0, str(kicad_scripts))
+    s_dir = str(search_dir or os.getcwd())
+    try:
+        import project_config as pc
+        cfg, src = pc.load_unified_config(s_dir, explicit_path=config_path)
+        prof_name, thresholds = pc.get_profile_thresholds(cfg, profile=profile)
+        found = bool(config_path or profile or (src and src != 'defaults'))
+        rv = dict(cfg.get('rail_voltages') or {})
+        rv.update(((cfg.get('analysis') or {}).get('power_rails') or {}).get('voltage_overrides') or {})
+        return found, prof_name, thresholds, rv
+    except Exception:
+        prof_name = profile or 'industrial'
+        thresholds = dict(_DEFAULT_PROFILES.get(prof_name, _DEFAULT_PROFILES['industrial']))
+        return bool(config_path or profile), prof_name, thresholds, {}
+
+
+def _parse_num(val):
+    if val is None:
+        return None
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    m = re.search(r'[-+]?\d+(?:\.\d+)?', s)
+    return float(m.group(0)) if m else None
+
+
+def _parse_voltage(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    m = re.search(r'(\d+(?:\.\d+)?)\s*(mV|kV|V)\b', s, re.I)
+    if m:
+        num = float(m.group(1))
+        unit = m.group(2).lower()
+        if unit == 'mv':
+            return num * 1e-3
+        if unit == 'kv':
+            return num * 1e3
+        return num
+    return _parse_num(s)
+
+
+def _parse_power_w(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    m = re.search(r'(\d+(?:\.\d+)?)\s*(mW|W)\b', s, re.I)
+    if m:
+        num = float(m.group(1))
+        return num * 1e-3 if m.group(2).lower() == 'mw' else num
+    return _parse_num(s)
+
+
+def _parse_ohms(val):
+    s = (str(val or '')).strip().replace('Ω', '').replace('ohm', '').replace('Ohm', '')
+    if not s:
+        return None
+    m = re.match(r'^(\d+)[rR](\d*)$', s)
+    if m:
+        return float(m.group(1) + '.' + (m.group(2) or '0'))
+    m = re.match(r'^(\d+(?:\.\d+)?)\s*([mkM]?)(?:\s|$|[^a-zA-Z])', s)
+    if not m:
+        return None
+    mult = {'m': 1e-3, '': 1.0, 'k': 1e3, 'M': 1e6}.get(m.group(2), 1.0)
+    return float(m.group(1)) * mult
+
+
+def _infer_pkg_power_w(footprint, value=''):
+    text = f"{footprint or ''} {value or ''}"
+    for pkg, pw in _PKG_POWER_W.items():
+        if re.search(r'(?<!\d)' + pkg + r'(?!\d)', text):
+            return pw
+    return _parse_power_w(value)
+
+
+def _infer_rail_voltage(nets, rail_voltages=None):
+    rv = rail_voltages or {}
+    best = None
+    for net in nets or []:
+        if not net:
+            continue
+        leaf = net.rsplit('/', 1)[-1]
+        if leaf.upper() in ('GND', 'AGND', 'DGND', 'PGND', 'VSS', '0V'):
+            continue
+        for cand in (net, leaf):
+            if cand in rv and isinstance(rv[cand], (int, float)):
+                v = abs(float(rv[cand]))
+                best = v if best is None else max(best, v)
+        m = re.search(r'(?:^|[_+])(\d+)V(\d+)?(?:$|_)', leaf, re.I)
+        if m:
+            v = float(f"{m.group(1)}.{m.group(2) or 0}")
+            best = v if best is None else max(best, v)
+        elif re.match(r'^\+?VBUS', leaf, re.I):
+            best = 5.0 if best is None else max(best, 5.0)
+    return best
+
+
+def _is_populated_avl(val):
+    s = str(val or '').strip()
+    return bool(s) and s.lower() not in ('-', 'na', 'n/a', 'none', 'tbd', '~', 'null')
+
+
+def _is_mlcc(ref, fp, val, comp_type=''):
+    if comp_type and 'mlcc' in comp_type.lower():
+        return True
+    if not re.match(r'^C\d', ref or '', re.I):
+        return False
+    combined = f"{fp or ''} {val or ''}".lower()
+    if any(k in combined for k in ('elec', 'radial', 'tantal', 'cp_', 'polymer', 'supercap')):
+        return False
+    return True
+
+
+def check_part_derating_and_avl(records, thresholds, profile_name='industrial',
+                                rail_voltages=None, enforce_avl=True):
+    """Run blocking MLCC voltage derating, resistor power derating, and AVL checks.
+
+    Returns (blockers: list[str], warnings: list[str], checked_counts: dict).
+    """
+    mlcc_max = float(thresholds.get('mlcc_voltage_derating_max', 0.50))
+    res_max = float(thresholds.get('resistor_power_derating_max', 0.50))
+    req_avl = bool(thresholds.get('require_avl_second_source', profile_name == 'industrial')) and enforce_avl
+
+    blockers = []
+    warnings = []
+    counts = {'mlcc_checked': 0, 'resistor_checked': 0, 'avl_checked': 0}
+
+    for rec in records:
+        if rec.get('dnp'):
+            continue
+        ref = rec.get('ref', '')
+        val = rec.get('value', '')
+        fp = rec.get('footprint', '')
+        comp_type = rec.get('comp_type', '')
+
+        # 1. MLCC Voltage Derating Gate
+        if _is_mlcc(ref, fp, val, comp_type):
+            rated_v = rec.get('rated_voltage')
+            if rated_v is None:
+                rated_v = _parse_voltage(f"{val} {rec.get('mpn', '')}")
+            rail_v = rec.get('rail_voltage')
+            if rail_v is None:
+                rail_v = _infer_rail_voltage(rec.get('nets'), rail_voltages)
+            if rail_v is not None and rail_v > 0:
+                if rated_v is None or rated_v <= 0:
+                    blockers.append(
+                        f"MLCC_DERATING [{ref}]: Missing rated voltage on {rail_v:.2f}V rail "
+                        f"(profile '{profile_name}' requires <= {mlcc_max*100:.0f}% rated V)"
+                    )
+                else:
+                    counts['mlcc_checked'] += 1
+                    ratio = rail_v / rated_v
+                    if ratio > mlcc_max + 1e-9:
+                        blockers.append(
+                            f"MLCC_DERATING [{ref}]: {rail_v:.2f}V / {rated_v:.2f}V = {ratio*100:.1f}% "
+                            f"> {mlcc_max*100:.0f}% limit ({profile_name})"
+                        )
+
+        # 2. Resistor Power Derating Gate
+        if re.match(r'^R\d', ref or '', re.I):
+            p_rated = rec.get('rated_power')
+            if p_rated is None:
+                p_rated = _infer_pkg_power_w(fp, val)
+            p_diss = rec.get('power_diss')
+            if p_diss is None:
+                ohms = rec.get('resistance_ohm') or _parse_ohms(val)
+                i_max = rec.get('current_a')
+                v_drop = rec.get('v_drop')
+                if ohms and ohms > 0:
+                    if i_max is not None:
+                        p_diss = (i_max ** 2) * ohms
+                    elif v_drop is not None:
+                        p_diss = (v_drop ** 2) / ohms
+            if p_diss is not None and p_diss > 0 and p_rated is not None and p_rated > 0:
+                counts['resistor_checked'] += 1
+                ratio = p_diss / p_rated
+                if ratio > res_max + 1e-9:
+                    blockers.append(
+                        f"RESISTOR_POWER_DERATING [{ref}]: {p_diss*1e3:.1f}mW / {p_rated*1e3:.1f}mW = "
+                        f"{ratio*100:.1f}% > {res_max*100:.0f}% limit ({profile_name})"
+                    )
+
+        # 3. AVL / Alternate_MPN Second-Source Gate (Industrial profile)
+        if req_avl and _ACTIVE_CRITICAL_REF_RE.match(ref or ''):
+            counts['avl_checked'] += 1
+            alt = rec.get('alternate_mpn') or rec.get('avl')
+            if not _is_populated_avl(alt):
+                blockers.append(
+                    f"MISSING_AVL [{ref} ({rec.get('mpn') or val})]: Alternate_MPN / AVL required "
+                    f"on active/critical parts in '{profile_name}' profile"
+                )
+
+    return blockers, warnings, counts
+
+
+def records_from_bom_csv(csv_path):
+    """Parse a BOM CSV into normalized records for derating and AVL checks."""
+    records = []
+    with open(csv_path, 'r', encoding='utf-8-sig', newline='') as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            norm = {k.strip().lower(): (v or '').strip() for k, v in row.items() if k}
+            ref_raw = norm.get('reference') or norm.get('designator') or norm.get('ref') or ''
+            refs = [r.strip() for r in re.split(r'[,\s]+', ref_raw) if r.strip()] or [ref_raw]
+            dnp_val = (norm.get('dnp') or norm.get('mount_type') or '').lower()
+            is_dnp = dnp_val in ('1', 'true', 'yes', 'dnp', 'mech')
+            for r in refs:
+                records.append({
+                    'ref': r,
+                    'value': norm.get('value') or norm.get('comment') or '',
+                    'footprint': norm.get('footprint') or '',
+                    'mpn': norm.get('mpn') or norm.get('manufacturer part') or '',
+                    'comp_type': norm.get('type') or norm.get('category') or '',
+                    'rated_voltage': _parse_voltage(
+                        norm.get('rated_voltage') or norm.get('voltage_rating') or norm.get('v_rated') or norm.get('voltage')
+                    ),
+                    'rail_voltage': _parse_voltage(
+                        norm.get('rail_voltage') or norm.get('applied_voltage') or norm.get('v_rail')
+                    ),
+                    'rated_power': _parse_power_w(
+                        norm.get('rated_power') or norm.get('power_rating') or norm.get('p_rated')
+                    ),
+                    'power_diss': _parse_power_w(
+                        norm.get('power_diss') or norm.get('p_diss') or norm.get('power_w') or norm.get('dissipation')
+                    ),
+                    'current_a': _parse_num(norm.get('current_a') or norm.get('i_max')),
+                    'v_drop': _parse_voltage(norm.get('v_drop') or norm.get('voltage_drop')),
+                    'alternate_mpn': norm.get('alternate_mpn') or norm.get('alt_mpn') or norm.get('second_source') or '',
+                    'avl': norm.get('avl') or '',
+                    'dnp': is_dnp,
+                    'nets': [n.strip() for n in (norm.get('nets') or norm.get('net') or '').split(',') if n.strip()],
+                })
+    return records
+
+
+def records_from_netlist_xml(xml_path):
+    """Extract normalized component records + connected nets from a kicadxml netlist."""
+    root = ET.parse(xml_path).getroot()
+    ref_nets = {}
+    nets_el = root.find('nets')
+    if nets_el is not None:
+        for n in nets_el.findall('net'):
+            nname = n.get('name') or ''
+            for nd in n.findall('node'):
+                ref_nets.setdefault(nd.get('ref') or '', []).append(nname)
+
+    records = []
+    comps_el = root.find('components')
+    if comps_el is None:
+        return records
+    for c in comps_el.findall('comp'):
+        ref = c.get('ref') or ''
+        if ref.startswith('#'):
+            continue
+        fields = {e.get('name'): (e.text or '').strip() for e in c.find('fields')} if c.find('fields') is not None else {}
+        f_low = {k.strip().lower(): v for k, v in fields.items() if k}
+        props = {p.get('name'): (p.get('value') or '') for p in c.findall('property')}
+        is_dnp = 'dnp' in props or 'exclude_from_bom' in props
+        fp = (c.findtext('footprint') or '').split(':')[-1]
+        val = c.findtext('value') or ''
+        records.append({
+            'ref': ref,
+            'value': val,
+            'footprint': fp,
+            'mpn': fields.get('MPN') or fields.get('Manufacturer Part') or '',
+            'comp_type': f_low.get('type') or f_low.get('category') or '',
+            'rated_voltage': _parse_voltage(
+                f_low.get('rated_voltage') or f_low.get('voltage_rating') or f_low.get('v_rated') or f_low.get('voltage')
+            ),
+            'rail_voltage': _parse_voltage(
+                f_low.get('rail_voltage') or f_low.get('applied_voltage') or f_low.get('v_rail')
+            ),
+            'rated_power': _parse_power_w(
+                f_low.get('rated_power') or f_low.get('power_rating') or f_low.get('p_rated')
+            ),
+            'power_diss': _parse_power_w(
+                f_low.get('power_diss') or f_low.get('p_diss') or f_low.get('power_w') or f_low.get('dissipation')
+            ),
+            'current_a': _parse_num(f_low.get('current_a') or f_low.get('i_max')),
+            'v_drop': _parse_voltage(f_low.get('v_drop') or f_low.get('voltage_drop')),
+            'alternate_mpn': fields.get('Alternate_MPN') or fields.get('Alt_MPN') or fields.get('Second_Source') or '',
+            'avl': fields.get('AVL') or '',
+            'dnp': is_dnp,
+            'nets': ref_nets.get(ref, []),
+        })
+    return records
 
 # TI device-name prefixes, only those no other maker uses with a digit after them (SN74 logic, SN65/SN75 interface,
 # TXS/TXB/TXU translators, OPA, ADS, DRV, HDC, TUSB, TMUX); ISO, REF and TMP only with as many digits as TI's own
@@ -237,13 +558,37 @@ def main():
     ap.add_argument('--need', type=int, help='minimum stock of the best variant, instead of the sourcing.json order need')
     ap.add_argument('--cli', default=sourcing.default_cli())
     ap.add_argument('--no-lifecycle', action='store_true')
+    ap.add_argument('--bom-csv', help='BOM CSV to run blocking MLCC/resistor derating and AVL second-source gates on')
+    ap.add_argument('--netlist', help='KiCad XML netlist to run blocking MLCC/resistor derating and AVL gates on')
+    ap.add_argument('--config', help='Path to unified .kicad-happy.json config')
+    ap.add_argument('--profile', choices=('prototype', 'industrial'), help='Override active profile from config')
     a = ap.parse_args()
     names = list(a.names)
     if a.from_text:
         names += NAME_RE.findall(sys.stdin.read())
     names = list(dict.fromkeys(n.upper() for n in names))
-    if not names:
-        sys.exit('no part names given or found')
+    if not names and not a.bom_csv and not a.netlist:
+        sys.exit('no part names, --bom-csv, or --netlist given')
+
+    bad = 0
+    if a.bom_csv or a.netlist:
+        search_dir = a.project or os.path.dirname(os.path.abspath(a.bom_csv or a.netlist))
+        _, prof_name, thresholds, rv = load_profile_gate_config(search_dir, a.config, a.profile)
+        recs = records_from_bom_csv(a.bom_csv) if a.bom_csv else records_from_netlist_xml(a.netlist)
+        blockers, warnings, counts = check_part_derating_and_avl(
+            recs, thresholds, profile_name=prof_name, rail_voltages=rv, enforce_avl=True
+        )
+        print(f"Derating & AVL Gate (profile={prof_name}): "
+              f"{counts['mlcc_checked']} MLCCs, {counts['resistor_checked']} resistors, "
+              f"{counts['avl_checked']} active/critical AVL checks")
+        for w in warnings:
+            print(f"  [WARN] {w}")
+        for b in blockers:
+            print(f"  [FAIL] {b}")
+        bad += len(blockers)
+        if not names:
+            sys.exit(1 if bad else 0)
+
     try:
         ctx = sourcing.resolve(a.project, a.region, a.sourcing)
     except sourcing.SourcingError as e:
@@ -252,7 +597,6 @@ def main():
     for n in ctx['notes'][1:]:
         print('  note: ' + n)
     reg = ctx['region']
-    bad = 0
     for n in names:
         order, policy, _ = sourcing.need_for(ctx, a.per_board, n if re.match(r'^C\d+$', n) else None)
         need = a.need if a.need is not None else max(order, policy)

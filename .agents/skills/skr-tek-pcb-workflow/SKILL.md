@@ -81,34 +81,51 @@ Configure two native variants inside KiCad 10:
 
 ### Phase 1: Architecture, Power Tree & Cost Lock
 1. Design system block diagram, power tree (current/thermal margins), reset/clock tree, and analog/digital ground partitioning.
-2. Select parts obeying JLCPCB Basic -> Preferred Extended -> Extended priority and run `scripts/split_bom_arbitrage.py`.
+2. Select parts obeying JLCPCB Basic -> Preferred Extended -> Extended priority (respecting `max_jlc_extended_parts` in `.kicad-happy.json`) and run `scripts/split_bom_arbitrage.py`.
 3. Run `spice` sanity simulations on risky analog front-ends, filters, and regulators.
-4. Generate **`P1_Architecture_Cost_Report.pdf`** using `references/phase-gate-report-templates.md`.
-5. **STOP GATE:** Tech Lead reviews and signs off architecture, $3 Extended parts, and India DNP list.
+4. **BLOCKING GATE (Halt on any non-zero exit code):**
+   - `python .agents/skills/pcb-part-selection/scripts/part_gate.py --bom-csv <bom.csv> --config .kicad-happy.json` (enforces MLCC voltage derating, resistor power derating, and `Alternate_MPN` / `AVL` in `industrial` profile)
+   - `python .agents/skills/skr-tek-pcb-workflow/scripts/split_bom_arbitrage.py <bom.csv> --qty <N> --out-dir bom_outputs`
+5. Generate **`P1_Architecture_Cost_Report.pdf`** using `references/phase-gate-report-templates.md`.
+6. **STOP GATE:** Tech Lead reviews and signs off architecture, $3 Extended parts, and India DNP list.
 
 ### Phase 2: A4 Hierarchical Schematics (`ERC = 0`)
 1. **MANDATORY:** Read `references/schematic-standards-and-checklists.md` completely before creating or editing sheets.
 2. Build strictly **A4 Landscape** hierarchical sheets in the `P<No>_<NAME>` sequence, with **Page 1 (`P02_SYSTEM_ARCHITECTURE` or Root Sheet)** displaying the locked color-coded Architecture Block Diagram + compact spec summary.
-3. Enforce net naming (`VCC_3V3`, `XTAL_`, `RST_`, `CLK_`, `n` active-low, `_P`/`_N` diff pairs, serial-path suffixes), color-coded HW/Layout/SW notes, impedance callouts, strapping truth tables, and DFT provisions (test points on power/reset/programming + extra GND test points + 0-ohm rail jumpers).
-4. Run `kicad-cli sch erc --severity-all --format json` until **`ERC = 0`** (zero hidden waivers).
+3. Enforce net naming (`VCC_`, `XTAL_`, `RST_`, `CLK_`, `n` active-low, `_P`/`_N` diff pairs, serial-path suffixes), color-coded HW/Layout/SW notes, impedance callouts, strapping truth tables, and DFT provisions (test points on power/reset/programming + extra GND test points + 0-ohm rail jumpers).
+4. **BLOCKING GATE (Halt on any non-zero exit code):**
+   - Dot-source `. .\scripts\set_kicad_env.ps1`
+   - `kicad-cli sch erc --severity-all --format json -o erc.json <root.kicad_sch>` (`ERC = 0`, zero hidden waivers)
+   - `python .agents/skills/pcb-part-selection/scripts/bom_check.py <root.kicad_sch> --config .kicad-happy.json` (stock, local datasheets, MLCC/resistor derating, and `industrial` AVL check)
+   - Sync initial `.kicad_pcb` and run `& "C:\Program Files\KiCad\10.0\bin\python.exe" scripts\audit_netlist_sanity.py <board.kicad_pcb> --config .kicad-happy.json` (orphan R/C nets, missing CS/RST/EN/BOOT pull-ups, diode polarity)
+   - `python .agents/skills/skr-tek-pcb-workflow/scripts/split_bom_arbitrage.py <bom.csv> --qty <N>`
 5. Verify every applicable item in `references/schematic-standards-and-checklists.md` (e-con Sec 5 + azonenberg + KLC).
 6. Generate a **separate PDF report for EVERY hierarchical sheet** (`P2_Sheet_<Name>_Report.pdf`).
 7. **STOP GATE:** Tech Lead signs off every sheet PDF. RefDes numbering is now frozen (incremental annotation only).
 
 ### Phase 3: Placement, AI Baseline Routing & Manual Re-Routing
 1. **MANDATORY:** Read `references/layout-and-cam-checklist.md` and `references/si-emc-mixed-signal-audit.md` (floorplanning section).
-2. Import netlist, apply 4-layer stackup (`Sig/Pwr - GND - GND/Pwr - Sig`) and JLCPCB Economic DRC rules. Reuse verified KiCad 10 **PCB Design Blocks** where available.
-3. Place all JLCPCB-populated components on **Top (`F.Cu`)** only, separating quiet analog zones from switching SMPS and high-speed digital zones.
-4. Route to **`0 unconnected pads`**. Keep **100% of AI-generated tracks and vias UNLOCKED**.
-5. Commit and tag Git baseline: `git tag -a <rev>-phase3-ai-baseline -m "Phase 3 AI baseline (0 unconnected)"`.
-6. Generate **`P3_Placement_Routability_Report.pdf`**.
-7. **HUMAN MANUAL PASS:** Engineer walks every trace one by one, deletes the AI route, manually re-routes cleanly, and presses **`L` (Lock)** on every finished manual track/via.
-8. Run `python scripts/check_manual_routes.py <board.kicad_pcb> --strict` to verify manual lock completion before entering Phase 4.
+2. **Pre-Route KLC Gate:** Run `.\scripts\run_klc_gate.ps1` (halts on non-zero exit) and copy selected `templates\*.kicad_dru` into `<project>.kicad_dru`.
+3. Import netlist, apply 4-layer stackup (`Sig/Pwr - GND - GND/Pwr - Sig`) with `In1.Cu`/`In2.Cu` declared `(type power)`. Place all JLCPCB-populated components on **Top (`F.Cu`)** only, separating quiet analog zones from switching SMPS and high-speed digital zones.
+4. **Critical-Net Lock Before Autorouting:** Manually route and Lock (`L`) all critical net classes (`Power`, `Buck`/`LX`/`FB`, `Analog`/`RTD`, `USB_90E`, `XTAL`/`RF`) BEFORE invoking `freerouting.exe` (`--router.autorouter.ignore_net_classes=GND`) on low-speed digital nets.
+5. **BLOCKING GATE (Halt on any non-zero exit code):**
+   - `python .agents/skills/skr-tek-pcb-workflow/scripts/check_manual_routes.py <board.kicad_pcb>` (exits `1` if any critical net class track/via is unlocked or violated; add `--strict` before Phase 4 after manual re-routing)
+   - `kicad-cli pcb drc --schematic-parity --refill-zones --severity-all --format json -o drc.json <board.kicad_pcb>` (`0` errors, `0` unconnected pads)
+   - `& "C:\Program Files\KiCad\10.0\bin\python.exe" scripts\audit_netlist_sanity.py <board.kicad_pcb> --config .kicad-happy.json`
+6. Commit and tag Git baseline: `git tag -a <rev>-phase3-ai-baseline -m "Phase 3 AI baseline (0 unconnected)"`.
+7. Generate **`P3_Placement_Routability_Report.pdf`**.
+8. **HUMAN MANUAL PASS:** Engineer walks every remaining AI trace, deletes the AI route, manually re-routes cleanly, presses **`L` (Lock)**, and re-runs `check_manual_routes.py <board.kicad_pcb> --strict` (must exit `0`).
 
 ### Phase 4: Post-Manual Audit (SI, EMC, Analog & DFM) — Interactive Stop-and-Ask
 1. **MANDATORY:** Read `references/si-emc-mixed-signal-audit.md` and `references/layout-and-cam-checklist.md`.
-2. Run `kicad-cli pcb drc --schematic-parity --refill-zones --format json` and generate `KiRI`/`kidiff` visual diff against `<rev>-phase3-ai-baseline`.
-3. Audit manually routed traces for analog crosstalk ("talkback"), parallel aggressor-victim coupling, reference-plane splits, switching loop area, decoupling via inductance, impedance/skew, thermal relief/tombstoning, QFN paste, MLCC edge-stress clearance, and India DNP hand-solder/tweezer clearance.
+2. **BLOCKING GATE (Halt on any non-zero exit code):**
+   - `python .agents/skills/skr-tek-pcb-workflow/scripts/check_manual_routes.py <board.kicad_pcb> --strict`
+   - `kicad-cli pcb drc --schematic-parity --refill-zones --severity-all --format json -o drc.json <board.kicad_pcb>` (`0` errors, `0` parity, `0` unconnected)
+   - `& "C:\Program Files\KiCad\10.0\bin\python.exe" scripts\audit_netlist_sanity.py <board.kicad_pcb> --config .kicad-happy.json`
+   - `python .agents/skills/kicad/scripts/analyze_schematic.py <root.kicad_sch> --output sch.json` & `python .agents/skills/kicad/scripts/analyze_pcb.py <board.kicad_pcb> --full --schematic sch.json --output pcb.json`
+   - `python .agents/skills/emc/scripts/emc_rules.py --schematic sch.json --pcb pcb.json --config .kicad-happy.json` (ESD/TVS proximity & <= 1.5 mm stub, zero `In1.Cu` signal tracks, RF/XTAL keepout)
+   - `python .agents/skills/pcb-part-selection/scripts/part_gate.py --bom-csv <bom.csv> --config .kicad-happy.json`
+3. Generate `KiRI`/`kidiff` visual diff against `<rev>-phase3-ai-baseline` and audit manually routed traces for analog crosstalk ("talkback"), parallel aggressor-victim coupling, reference-plane splits, switching loop area, decoupling via inductance, impedance/skew, thermal relief/tombstoning, QFN paste, MLCC edge-stress clearance, and India DNP hand-solder/tweezer clearance.
 4. **MANDATORY INTERACTIVE STOP-AND-ASK LOOP:** For EVERY detected risk that could break electrically, thermally, or mechanically, **STOP** and output:
    - **Risk ID & Location:** Net / Component / Layer / (X, Y)
    - **What Will Break:** Concrete failure mode
@@ -120,15 +137,20 @@ Configure two native variants inside KiCad 10:
 6. Generate **`P4_Design_Evaluation_Report.pdf`** (risk resolution table, visual diff summary, `DRC = 0` & schematic-parity proof).
 7. **STOP GATE:** Tech Lead confirms 1:1 paper check passed and signs off `P4_Design_Evaluation_Report.pdf`.
 
-### Phase 5: Manufacturing Release (JLCPCB Economic + India DNP)
-1. Execute final **JLCPCB Economic Tier-Trap Audit** (zero Bottom populated parts, no THT left on JLC accidentally, package/pitch check).
-2. Run KiCad 10 `jobset` (with `--variant JLCPCB_PCBA` and `--variant FULL_ASSEMBLED`) to produce:
-   - `JLCPCB_Gerbers_Drill.zip` + `JLCPCB_CPL.csv`
-   - `JLCPCB_Economy_PCBA_BOM.csv` (`--no-dnp`)
-   - `India_Local_DNP_BOM.csv` (Robu.in / Robocraze / OnlyScrews SKUs, URLs, INR subtotal)
-   - **India-DNP Interactive HTML BOM (`iBOM`)** + **3D PDF**
-3. Generate **`P5_Release_Manufacturing_Report.pdf`**.
-4. **STOP GATE:** Human verifies pin-1 orientation in JLCPCB 3D/DFM previewer, confirms Economic PCBA tier in checkout, and signs off `P5_Release_Manufacturing_Report.pdf`.
+### Phase 5: Manufacturing Release (CM-Agnostic + JLCPCB Economic / India DNP)
+1. **BLOCKING PRE-RELEASE GATE (Halt on any non-zero exit code):**
+   - `.\scripts\run_klc_gate.ps1`
+   - `kicad-cli pcb drc --schematic-parity --refill-zones --severity-all --format json -o drc.json <board.kicad_pcb>`
+   - `& "C:\Program Files\KiCad\10.0\bin\python.exe" scripts\audit_netlist_sanity.py <board.kicad_pcb> --config .kicad-happy.json`
+2. Run KiCad 10 exports / `jobset` (with `--variant JLCPCB_PCBA` and `--variant FULL_ASSEMBLED`) into `production_release/`:
+   - Gerbers + Excellon PTH/NPTH drills (`gerbers/` + `<PROJECT>_Gerbers.zip`)
+   - IPC-D-356 netlist (`<PROJECT>.d356`)
+   - ODB++ (`<PROJECT>_odb.zip`) AND/OR IPC-2581 (`<PROJECT>_ipc2581.xml`)
+   - Rotation-verified CPL (`JLCPCB_CPL.csv`), BOM with `Alternate_MPN` / `AVL` (`JLCPCB_Economy_PCBA_BOM.csv`), `India_Local_DNP_BOM.csv` (`split_bom_arbitrage.py`), India-DNP `iBOM`, and `F.Fab` fabrication + assembly PDFs + 3D PDF.
+3. **BLOCKING RELEASE GATE (Halt on any non-zero exit code):**
+   - `python .agents/skills/kicad/scripts/fab_release_gate.py --schematic sch.json --pcb pcb.json --gerbers gerbers.json --release-dir production_release --config .kicad-happy.json --text`
+4. Generate **`P5_Release_Manufacturing_Report.pdf`**.
+5. **STOP GATE:** Human verifies pin-1 orientation in CM 3D/DFM previewer, confirms Economic PCBA tier in checkout, and signs off `P5_Release_Manufacturing_Report.pdf`.
 
 ### Phase 6: Post-Fab Bring-Up, Debug & ECO Loop
 1. Generate **`P6_Bringup_Checklist.pdf`** tied directly to Phase 2 test points and 0-ohm rail jumpers:
@@ -141,4 +163,4 @@ Configure two native variants inside KiCad 10:
 ---
 <!-- SKR-TEK-PHASE-FENCE -->
 ## SKR Tek Phase Fence
-- **Scope:** Master orchestrator across Phases 0-5. Enforce hard phase gates, fresh sessions per phase, local Freerouting CLI (no custom Python autorouters), raw-netlist sanity checks, and India DNP + JLCPCB Economic PCBA cost arbitrage.
+- **Scope:** Master orchestrator across Phases 0-6 (v3.0). Enforce unified `.kicad-happy.json` profile thresholds, blocking phase-gate scripts (halt on any non-zero exit code), fresh sessions per phase, local Freerouting CLI (no custom Python autorouters), raw-netlist sanity checks, CM-agnostic release artifacts, and India DNP + JLCPCB Economic PCBA cost arbitrage.
